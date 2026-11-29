@@ -1,0 +1,4 @@
+interface:
+  display_name: "Session Digest"
+  short_description: "按时间获取本机 Session 记录"
+  default_prompt: "获取今天的 Session 记录。"

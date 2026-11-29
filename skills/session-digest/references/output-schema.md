@@ -1,0 +1,115 @@
+# Result Contract 与 JSONL
+
+## Result Contract
+
+stdout 返回一行 JSON。成功时 `ok:true`，`data.path` 是可读取的 JSONL 路径，`data` 的其余字段与 `meta` 行一致（除 `type`）。来源读取失败或有坏行时，仍可返回已扫描的记录，详见 `data.sources`。
+
+脚本用 `ok:false`、`data:null` 和包含 `message`、`nextStep` 的 `error` 报告失败。
+
+## 输出选项
+
+- 默认写入临时 JSONL。`--out PATH` 指定输出路径，可原子替换旧摘要。开启打码时使用无敏感文本的路径。
+- `--no-redact` 关闭默认打码，用于排查误伤。
+
+## 时间归属
+
+无偏移的输入时间沿用系统时区。Turn 按用户原话的时间归属，跨午夜的回复随原 Turn 输出。Subagent 并入父 Session，omp 只提取当前分支。
+
+Claude Code 保留主 Session 的历史用户输入，按 `parentUuid` 关联回复。压缩摘要只用于连接历史。
+
+Codex 优先按原生父 Turn ID 归属子任务。缺少 ID 时按唯一匹配的时间窗口归属。只能确认父 Session 时，活动计入 `unassignedActivity`。
+
+## 会话位置
+
+- Claude Code 使用 `CLAUDE_CONFIG_DIR/projects`，默认 `~/.claude/projects`。
+- omp 优先使用 `PI_CODING_AGENT_SESSION_DIR`。否则从当前 profile 的 `sessions` 目录读取，跟随 `PI_CONFIG_DIR`、默认 profile 的 `PI_CODING_AGENT_DIR` 或已启用的 `XDG_DATA_HOME`。
+
+## JSONL
+
+第一行是 `meta`。Session 按 `activeFrom` 升序排列。每组先写一行 `session`，再写该会话的 `turn`（仅 `prompts` 和 `turns`）。
+
+时间字段使用带本地偏移的 ISO-8601。默认先打码，再截断。超长文本追加 `…[+N]`，N 为截掉的字符数。
+
+---
+
+## meta
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `type` | `"meta"` | 固定值 |
+| `schemaVersion` | int | 当前为 `1` |
+| `level` | string | `index` / `prompts` / `turns` |
+| `since` | ISO-8601 | 区间左端（含） |
+| `until` | ISO-8601 | 区间右端（不含） |
+| `timezone` | string | 系统时区名，如 `Asia/Shanghai` |
+| `counts.sessions` | int | 输出的 Session 总数 |
+| `counts.turns` | int | 输出的 Turn 总数（index 级为 0） |
+| `counts.redactions` | int | 输出字段截断前的打码次数；同值出现在不同字段时分别计数 |
+| `sources.claude-code` | object | 见 Source 对象 |
+| `sources.codex` | object | 见 Source 对象 |
+| `sources.omp` | object | 见 Source 对象 |
+
+### Source 对象
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `status` | string | `ok` / `absent`（目录不存在）/ `error` |
+| `scanned` | bool（可选） | 下钻时，未选来源标为 `false`。此时 `status` 仅反映会话目录是否存在，`files` 和 `skippedLines` 为 0 |
+| `files` | int | 成功读取的 Session 文件数，含 subagent；标题索引不计入 |
+| `skippedLines` | int | 跳过的坏行数，含字段结构无法解析的记录 |
+| `errors` | string[] | 读取失败的文件路径列表 |
+
+---
+
+## session
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `type` | `"session"` | 固定值 |
+| `agent` | string | `claude-code` / `codex` / `omp` |
+| `id` | string | agent 原始 Session ID |
+| `title` | string | Session 标题（从会话文件或索引取） |
+| `recap` | string \| null | omp 专有；来自 `history.db`；其他 agent 无此字段 |
+| `project` | string | git 仓库根目录名；非 git 目录时取 cwd 目录名；worktree 归并到主仓库 |
+| `cwd` | string | Session 的工作目录绝对路径 |
+| `branch` | string \| null | git 分支。Claude Code：区间内末个 Turn 的 `gitBranch`；Codex：`session_meta.git.branch`；omp 及取不到时为 `null` |
+| `startedAt` | ISO-8601 \| null | Session 第一条记录的时间戳 |
+| `activeFrom` | ISO-8601 | 区间内首个 Turn 的时间戳。仅有待归属的子任务活动时取最早的子任务开始时间 |
+| `activeTo` | ISO-8601 | 区间内末个 Turn 的时间戳。仅有待归属的子任务活动时取最晚的子任务开始时间 |
+| `turnCount` | int | 区间内的 Turn 数 |
+| `firstPrompt` | string | 区间内首条用户原话，≤200 字；`turnCount` 为 0 时为空字符串 |
+| `skills` | string[] | 区间内 Turn 与待归属子任务的 Skill 名去重列表 |
+| `filesChanged` | string[] | 区间内 Turn 与待归属子任务改动文件的去重列表；cwd 下转为相对路径，主目录下可用 `~` 缩写 |
+| `commits` | string[] | 区间内 Turn 与待归属子任务的 commit 列表，格式 `[branch sha] subject` |
+| `mergedPullRequests` | object[]（可选） | 区间内 Turn 与待归属子任务的 PR 合并去重列表，每项包含 `repository`（字符串）和 `number`（整数）。目前从 Codex 记录的 GitHub 合并操作结果提取 |
+| `subagentCount` | int | 折叠进本 Session 的 subagent 数量 |
+| `unassignedActivity` | object（可选） | 可确认父 Session、无法定位父 Turn 的 Codex 子任务活动。按子任务开始时间纳入区间。含 `filesChanged`、`commits`、`skills`、`mergedPullRequests` 和 `subagentCount`，已计入 Session 汇总 |
+
+---
+
+## turn
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `type` | `"turn"` | 固定值 |
+| `agent` | string | 同 session.agent |
+| `sessionId` | string | 对应 session.id |
+| `at` | ISO-8601 | 用户原话的时间戳 |
+| `prompt` | string | 用户原话，≤500 字；已去除注入上下文、工具结果、agent 提问回答等 |
+| `reply` | string | **仅 `turns` 级**；Turn 内最后一段助手正文，≤1000 字。Codex 优先取最终回复，只有进度消息时留空 |
+| `tools` | object | **仅 `turns` 级**；各工具调用次数，如 `{"Bash": 3, "Edit": 1}` |
+| `filesChanged` | string[] | **仅 `turns` 级**；本 Turn 改动的文件（含 subagent 产出）；路径规则同 session |
+| `commits` | string[] | **仅 `turns` 级**；本 Turn 的 commit 列表 |
+| `mergedPullRequests` | object[]（可选） | **仅 `turns` 级**；本 Turn 内确认成功的 PR 合并，格式同 Session |
+
+---
+
+## 去噪规则摘要
+
+| Agent | 保留的用户原话 | 剔除 |
+|---|---|---|
+| Claude Code | 主 Session 的用户文本 | 压缩摘要、元数据、sidechain、工具结果、AskUserQuestion 回答、已知注入标签及中断标记 |
+| Codex | `response_item` 中 `role=user` 且非纯包装消息的 `input_text` | 整段为 `<tag>…</tag>` 的包装消息、`# AGENTS.md instructions` 开头的消息、`<send_user_message_question_reply>` |
+| omp | 当前分支的用户文本，兼容字符串、文本块和 v1 线性日志 | `custom` / `custom_message`、`synthetic:true`、`attribution=agent` |
+
+Claude Code 和 omp 用工具调用 ID 配对结果，只记录确认成功的编辑和可识别的 Git 提交。Shell 直接写入可能漏记。
