@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-session_digest.py — scan Claude Code, Codex, and omp sessions by time or project.
+session_digest.py — scan local agent sessions by time or project.
 
 stdout: single Result Contract JSON line.
 JSONL output written to --out path (default: system temp file).
@@ -10,7 +10,7 @@ import json
 import os
 import sys
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePath
 
 if sys.version_info < (3, 14):
     _err = {"ok": False, "data": None,
@@ -22,10 +22,13 @@ if sys.version_info < (3, 14):
 # Python isolated mode does not include the script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from session_digest_lib.adapters.aipro import load_aipro_sessions
 from session_digest_lib.adapters.claude_code import load_cc_sessions
 from session_digest_lib.adapters.codex import load_codex_sessions
 from session_digest_lib.adapters.omp import load_omp_sessions
-from session_digest_lib.common import ProjectDirectory, _parse_iso, _project_directory, _project_name, _sys_tz, source_paths
+from session_digest_lib.common import (
+    ProjectDirectory, _parse_iso, _project_directory, _project_name, _session_path, _sys_tz, source_paths,
+)
 from session_digest_lib.output import _redact, _redact_value, write_digest
 
 
@@ -94,19 +97,20 @@ def main():
     if args["out"] and _redact(args["out"], redact)[1]:
         fail("--out contains sensitive text", "choose an output path without sensitive text")
 
-    adapters = {"claude-code": load_cc_sessions, "codex": load_codex_sessions, "omp": load_omp_sessions}
+    adapters = {"claude-code": load_cc_sessions, "codex": load_codex_sessions, "omp": load_omp_sessions,
+                "aipro": load_aipro_sessions}
     selected_agents = set()
     for selector in session_filter or ():
         agent, _, sid = selector.partition(":")
         if agent not in adapters or not sid.strip():
-            fail("invalid --session selector", "use claude-code:id, codex:id, or omp:id")
+            fail("invalid --session selector", "use " + ", ".join(f"{name}:id" for name in adapters))
         selected_agents.add(agent)
 
     selected_project = None
-    project_candidates: dict[tuple[bool, Path], ProjectDirectory] = {}
-    linked_paths: dict[tuple[bool, Path], set[Path]] = {}
+    project_candidates: dict[tuple[bool, PurePath], ProjectDirectory] = {}
+    linked_paths: dict[tuple[bool, PurePath], set[PurePath]] = {}
     project_directory = cache(_project_directory)
-    if project is not None and Path(project).is_absolute():
+    if project is not None and _session_path(project).is_absolute():
         try:
             selected_project = project_directory(project)
         except (OSError, RuntimeError) as exc:
@@ -141,8 +145,12 @@ def main():
             try:
                 paths = source_paths(home, agent)
                 if (project is not None and selected_project is None) or not session_filter or agent in selected_agents:
+                    options = {}
+                    if agent == "aipro":
+                        # An unresolved name or linked worktree still needs evidence from Session bodies.
+                        options["use_project_index"] = selected_project is not None and not selected_project.is_linked
                     loaded, source = load(home, since, until, session_filter, tz,
-                                          matches_project=matches_project if project is not None else None)
+                                          matches_project=matches_project if project is not None else None, **options)
                     sessions.extend(loaded)
                 else:
                     source["scanned"] = False

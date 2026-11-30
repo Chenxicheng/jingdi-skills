@@ -8,7 +8,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, tzinfo
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
@@ -23,6 +23,7 @@ class Activity:
     skills: list[str] = field(default_factory=list)
     merged_pull_requests: list[tuple[str, int]] = field(default_factory=list)
     subagents: set[str] = field(default_factory=set)
+    subagent_runs: list[SubagentRun] = field(default_factory=list)
 
     def include(self, activity: Activity, cwd: str, parent_cwd: str, home: Path):
         for path in activity.files_changed:
@@ -32,6 +33,23 @@ class Activity:
         self.skills.extend(activity.skills)
         self.merged_pull_requests.extend(activity.merged_pull_requests)
         self.subagents.update(activity.subagents)
+
+
+@dataclass(slots=True)
+class SubagentRun:
+    task_id: str
+    parent_call_id: str | None = None
+    parent_task_id: str | None = None
+    agent: str | None = None
+    description: str = ""
+    status: str = "unknown"
+    depth: int | None = None
+    started_at: datetime | None = None
+    ended_at: datetime | None = None
+    output_preview: str = ""
+    transcript_available: bool = False
+    activity: Activity = field(default_factory=Activity)
+    tools: dict[str, int] = field(default_factory=dict)
 
 
 class Turn(Activity):
@@ -51,7 +69,7 @@ class Turn(Activity):
 class Session:
     __slots__ = ("agent", "id", "title", "recap", "cwd", "branch",
                  "started_at", "turns", "subagent_count", "skills",
-                 "unassigned_activity", "unassigned_times")
+                 "unassigned_activity", "unassigned_times", "status", "ended_at", "last_event_at")
 
     def __init__(self, agent: str, sid: str, title: str, cwd: str,
                  branch: str | None = None,
@@ -69,6 +87,9 @@ class Session:
         self.skills: list[str] = []
         self.unassigned_activity = Activity()
         self.unassigned_times: list[datetime] = []
+        self.status: str | None = None
+        self.ended_at: datetime | None = None
+        self.last_event_at: datetime | None = None
 
     @property
     def active_from(self) -> datetime:
@@ -220,6 +241,8 @@ def _codex_home(home: Path) -> Path:
 
 
 def source_paths(home: Path, agent: str) -> tuple[Path, ...]:
+    if agent == "aipro":
+        return (home / ".aipro/transcripts",)
     if agent == "claude-code":
         config = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
         return ((_expand_home(config, home) if config else home / ".claude") / "projects",)
@@ -231,33 +254,46 @@ def source_paths(home: Path, agent: str) -> tuple[Path, ...]:
     return (codex_home / "sessions", codex_home / "archived_sessions")
 
 
+def _session_path(value: str) -> PurePath:
+    path = Path(value)
+    if path.is_absolute():
+        return path
+    for foreign in (PureWindowsPath(value), PurePosixPath(value)):
+        if foreign.is_absolute():
+            return foreign
+    return path
+
+
 def _rel_path(abs_path: str, cwd: str, home: Path | None = None) -> str:
+    path = _session_path(abs_path)
     try:
-        return str(Path(abs_path).relative_to(Path(cwd)))
+        return str(path.relative_to(_session_path(cwd)))
     except ValueError:
         h = home if home is not None else _home()
         try:
-            return "~/" + str(Path(abs_path).relative_to(h))
+            return "~/" + str(path.relative_to(h))
         except ValueError:
             return abs_path
 
 
 @dataclass(frozen=True, slots=True)
 class ProjectDirectory:
-    path: Path
+    path: PurePath
     name: str
     git_common: Path | None = None
     is_linked: bool = False
 
     @property
-    def identity(self) -> tuple[bool, Path]:
+    def identity(self) -> tuple[bool, PurePath]:
         return self.git_common is not None, self.git_common or self.path
 
 
 def _project_directory(cwd: str) -> ProjectDirectory | None:
-    p = Path(cwd)
+    p = _session_path(cwd)
     if not p.is_absolute() or "\x00" in cwd:
         return None
+    if not isinstance(p, Path):
+        return ProjectDirectory(p, p.name)
     try:
         resolved = p.resolve()
     except (OSError, UnicodeError):

@@ -23,7 +23,7 @@ def _open_jsonl(path: Path):
 
 
 def read_jsonl(path: Path, valid_record: Callable[[dict], bool] | None = None, *,
-               project_record: Callable[[dict], dict] | None = None) -> tuple[list[dict], int]:
+               project_record: Callable[[dict], dict | None] | None = None) -> tuple[list[dict], int]:
     records, skipped = [], 0
     read_errors = (OSError, UnicodeError, EOFError, zlib.error)
     if zstd is not None:
@@ -41,7 +41,9 @@ def read_jsonl(path: Path, valid_record: Callable[[dict], bool] | None = None, *
                 if not isinstance(record, dict) or (valid_record is not None and not valid_record(record)):
                     skipped += 1
                     continue
-                records.append(project_record(record) if project_record is not None else record)
+                projected = project_record(record) if project_record is not None else record
+                if projected is not None:
+                    records.append(projected)
     except read_errors as exc:
         raise OSError(f"cannot read session file: {path}") from exc
     return records, skipped

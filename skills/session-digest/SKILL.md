@@ -1,6 +1,6 @@
 ---
 name: session-digest
-description: 按项目目录或时间查询本机 Claude Code、Codex、omp 的 Session 记录，可用 agent:id 下钻。
+description: 按项目目录或时间查询本机 Claude Code、Codex、omp、AIPro 的 Session 记录，可用 agent:id 下钻。
 ---
 
 # session-digest
@@ -15,7 +15,7 @@ description: 按项目目录或时间查询本机 Claude Code、Codex、omp 的 
 |---|---|
 | `index`（默认） | Session 列表、改动文件、commit 等会话级记录 |
 | `prompts` | 另含每个 Turn 的时间与用户原话 |
-| `turns` | 再加助手回复、工具调用次数与 Turn 级改动记录 |
+| `turns` | 再加助手回复、工具调用、Turn 级改动和 AIPro 子 Agent 明细 |
 
 ## 2. 运行
 

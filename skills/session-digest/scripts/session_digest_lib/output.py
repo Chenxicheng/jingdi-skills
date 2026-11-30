@@ -4,14 +4,15 @@ import json
 import os
 import re
 import tempfile
+from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, tzinfo
 from functools import cache
-from pathlib import Path
+from pathlib import Path, PurePath
 from shutil import copyfileobj
 
 from .common import (
-    Activity, Session, Turn, _codex_home, _home, _omp_agent_dir, _omp_registered_files, _project_name,
+    Activity, Session, SubagentRun, Turn, _codex_home, _home, _omp_agent_dir, _omp_registered_files, _project_name,
     _to_local_iso, source_paths,
 )
 
@@ -79,7 +80,39 @@ def _merged_pull_requests(activities: list[Activity]) -> list[dict]:
     return [{"repository": repository, "number": number} for repository, number in pairs]
 
 
-def _session_row(sess: Session, tz: tzinfo, project: str, redact: bool) -> tuple[dict, int]:
+def _subagent_rows(runs: list[SubagentRun], tz: tzinfo) -> list[dict]:
+    rows = []
+    for run in runs:
+        start, end = run.started_at, run.ended_at
+        duration_ms = round((end.timestamp() - start.timestamp()) * 1000) if start and end else None
+        rows.append({
+            "taskId": run.task_id,
+            "parentCallId": run.parent_call_id,
+            "parentTaskId": run.parent_task_id,
+            "agent": run.agent,
+            "description": run.description,
+            "status": run.status,
+            "depth": run.depth,
+            "startedAt": _to_local_iso(start, tz) if start is not None else None,
+            "endedAt": _to_local_iso(end, tz) if end is not None else None,
+            "durationMs": duration_ms if duration_ms is not None and duration_ms >= 0 else None,
+            "outputPreview": run.output_preview,
+            "transcriptAvailable": run.transcript_available,
+            "tools": run.tools,
+            "filesChanged": list(dict.fromkeys(run.activity.files_changed)),
+            "commits": list(dict.fromkeys(run.activity.commits)),
+            "skills": list(dict.fromkeys(run.activity.skills)),
+        })
+    return rows
+
+
+def _trim_subagent_text(rows: list[dict]) -> None:
+    for row in rows:
+        row["description"] = _trunc(row["description"], 500)
+        row["outputPreview"] = _trunc(row["outputPreview"], 500)
+
+
+def _session_row(sess: Session, tz: tzinfo, project: str, redact: bool, *, level: str = "index") -> tuple[dict, int]:
     unassigned = sess.unassigned_activity
     activities = [*sess.turns, unassigned]
     row: dict = {
@@ -102,9 +135,13 @@ def _session_row(sess: Session, tz: tzinfo, project: str, redact: bool) -> tuple
     }
     if sess.agent == "omp":
         row["recap"] = sess.recap
+    if sess.status is not None:
+        row["status"] = sess.status
+        row["endedAt"] = _to_local_iso(sess.ended_at, tz) if sess.ended_at is not None else None
+        row["lastEventAt"] = _to_local_iso(sess.last_event_at, tz) if sess.last_event_at is not None else None
     if merged := _merged_pull_requests(activities):
         row["mergedPullRequests"] = merged
-    if sess.unassigned_times:
+    if sess.unassigned_times or unassigned.subagent_runs:
         row["unassignedActivity"] = {
             "filesChanged": list(dict.fromkeys(unassigned.files_changed)),
             "commits": list(dict.fromkeys(unassigned.commits)),
@@ -112,8 +149,15 @@ def _session_row(sess: Session, tz: tzinfo, project: str, redact: bool) -> tuple
             "mergedPullRequests": _merged_pull_requests([unassigned]),
             "subagentCount": len(unassigned.subagents),
         }
+        if level == "turns" and unassigned.subagent_runs:
+            tools = Counter()
+            for run in unassigned.subagent_runs:
+                tools.update(run.tools)
+            row["unassignedActivity"]["tools"] = dict(tools)
+            row["unassignedActivity"]["subagents"] = _subagent_rows(unassigned.subagent_runs, tz)
     row, total_redactions = _redact_value(row, redact)
     row["firstPrompt"] = _trunc(row["firstPrompt"], 200)
+    _trim_subagent_text(row.get("unassignedActivity", {}).get("subagents", []))
     return row, total_redactions
 
 
@@ -132,10 +176,13 @@ def _turn_row(t: Turn, sess: Session, level: str, tz: tzinfo, redact: bool) -> t
         row["commits"]      = list(dict.fromkeys(t.commits))
         if t.merged_pull_requests:
             row["mergedPullRequests"] = _merged_pull_requests([t])
+        if t.subagent_runs:
+            row["subagents"] = _subagent_rows(t.subagent_runs, tz)
     row, total_redactions = _redact_value(row, redact)
     row["prompt"] = _trunc(row["prompt"], 500)
     if level == "turns":
         row["reply"] = _trunc(row["reply"], 1000)
+        _trim_subagent_text(row.get("subagents", []))
     return row, total_redactions
 
 
@@ -168,9 +215,10 @@ def _publish_digest(rows, data: dict, out_path: str | None) -> str:
             raise OSError("output path must not be a symlink")
         resolved = target.resolve()
         home = _home()
-        source_dirs = {root for agent in ("claude-code", "codex", "omp") for root in source_paths(home, agent)}
+        source_dirs = {root for agent in ("claude-code", "codex", "omp", "aipro") for root in source_paths(home, agent)}
         omp_data = _omp_agent_dir(home)
-        source_dirs.update((home / ".claude/projects", home / ".codex", home / ".omp/agent", omp_data / "sessions"))
+        source_dirs.update((home / ".claude/projects", home / ".codex", home / ".omp/agent", omp_data / "sessions",
+                            home / ".aipro"))
         registered = _omp_registered_files(source_paths(home, "omp")[2])
         protected = {
             (_codex_home(home) / "session_index.jsonl").resolve(),
@@ -215,7 +263,7 @@ def _publish_digest(rows, data: dict, out_path: str | None) -> str:
 
 def write_digest(sessions: list[Session], sources: dict, *, level: str, since: datetime | None,
                  until: datetime | None, tz: tzinfo, redact: bool, out_path: str | None,
-                 project_path: Path | None = None, project_name: Callable[[str], str] | None = None) -> dict:
+                 project_path: PurePath | None = None, project_name: Callable[[str], str] | None = None) -> dict:
     """Write the metadata first, followed by rows from matching sessions."""
     sessions.sort(key=lambda sess: sess.active_from)
     if project_name is None:
@@ -223,7 +271,7 @@ def write_digest(sessions: list[Session], sources: dict, *, level: str, since: d
     total_turns = total_redactions = 0
     with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+", encoding="utf-8") as rows:
         for sess in sessions:
-            row, count = _session_row(sess, tz, project_name(sess.cwd), redact)
+            row, count = _session_row(sess, tz, project_name(sess.cwd), redact, level=level)
             total_redactions += count
             rows.write(json.dumps(row) + "\n")
             if level != "index":

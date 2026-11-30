@@ -106,7 +106,7 @@ class TestArgErrors(unittest.TestCase):
                              home=Path(td))
         c = contract(out)
         self.assertTrue(c["ok"])
-        for src in ("claude-code", "codex", "omp"):
+        for src in ("claude-code", "codex", "omp", "aipro"):
             self.assertEqual(c["data"]["sources"][src]["status"], "absent")
 
 
