@@ -27,7 +27,11 @@ class Activity:
 
     def include(self, activity: Activity, cwd: str, parent_cwd: str, home: Path):
         for path in activity.files_changed:
-            absolute = home / path[2:] if path.startswith("~/") else Path(cwd) / path
+            absolute = _session_path(path)
+            if path.startswith("~/"):
+                absolute = home / path[2:]
+            elif not absolute.is_absolute():
+                absolute = _session_path(cwd) / path
             self.files_changed.append(_rel_path(str(absolute), parent_cwd, home))
         self.commits.extend(activity.commits)
         self.skills.extend(activity.skills)

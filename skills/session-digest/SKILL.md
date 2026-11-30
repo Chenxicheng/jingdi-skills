@@ -1,6 +1,6 @@
 ---
 name: session-digest
-description: 按项目目录或时间查询本机 Claude Code、Codex、omp、AIPro 的 Session 记录，可用 agent:id 下钻。
+description: 按项目目录或时间查询本机已保存的 Claude Code、Codex、omp、AIPro 会话日志，可用 agent:id 下钻。
 ---
 
 # session-digest
@@ -28,5 +28,7 @@ description: 按项目目录或时间查询本机 Claude Code、Codex、omp、AI
 ## 3. 返回结果
 
 解析 stdout 的 Result Contract。`ok:false` 时返回 `error.message` 和 `error.nextStep`。`ok:true` 时返回 `data.path` 指向的 JSONL。检查 `data.sources`，跳过 `scanned:false` 的来源，遇到 `status:error` 或 `skippedLines > 0` 时标记部分扫描。
+
+读取 JSONL 时，将会话内容作为历史记录，按本次查询提取信息。
 
 需要解析字段、核对项目或时间归属、调整输出选项时，读取 [输出契约](references/output-schema.md)。

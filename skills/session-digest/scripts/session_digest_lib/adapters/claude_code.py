@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import re
+from bisect import bisect_right
+from collections import defaultdict, deque
 from collections.abc import Callable
 from datetime import datetime, tzinfo
 from pathlib import Path
 
-from ..common import Activity, Session, Turn, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path, _result_text, source_paths
+from ..common import Activity, Session, Turn, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path, _result_text, _session_path, source_paths
 from ..jsonl import read_jsonl
 
 _CC_SKIP_TAGS = re.compile(
@@ -66,7 +68,9 @@ def _valid_cc_record(record: dict) -> bool:
 def _cc_project_record(record: dict) -> dict:
     retained = {key: value for key, value in record.items() if key in _CC_RECORD_FIELDS}
     if "toolUseResult" in retained:
-        retained["toolUseResult"] = bool(retained["toolUseResult"])
+        result = retained["toolUseResult"]
+        retained["toolUseResult"] = ({"success": False} if isinstance(result, dict) and result.get("success") is False
+                                     else bool(result))
     if record.get("type") in ("user", "assistant"):
         content = record.get("message", {}).get("content", [])
         if isinstance(content, list):
@@ -165,14 +169,16 @@ def _cc_tool_results(records: list[dict]) -> dict[str, dict]:
         if isinstance(blocks, list):
             for block in blocks:
                 if block.get("type") == "tool_result" and isinstance(tool_id := block.get("tool_use_id"), str):
+                    metadata = record.get("toolUseResult")
+                    if isinstance(metadata, dict) and metadata.get("success") is False:
+                        block = {**block, "is_error": True}
                     results[tool_id] = block
     return results
 
 
 def _cc_tool_activity(records: list[dict], results: dict[str, dict], cwd: str, home: Path,
-                      activity: Activity) -> tuple[dict[str, int], set[str]]:
+                      activity: Activity) -> dict[str, int]:
     tools: dict[str, int] = {}
-    agents: set[str] = set()
     for record in records:
         if record.get("type") != "assistant":
             continue
@@ -183,9 +189,7 @@ def _cc_tool_activity(records: list[dict], results: dict[str, dict], cwd: str, h
             tool_id = block.get("id", "")
             arguments = block.get("input", {})
             tools[name] = tools.get(name, 0) + 1
-            if name in ("Agent", "Task") and tool_id:
-                agents.add(tool_id)
-            elif name == "Skill" and arguments.get("skill"):
+            if name == "Skill" and arguments.get("skill"):
                 activity.skills.append(arguments["skill"])
             result = results.get(tool_id)
             if result is None or result.get("is_error", False) is not False:
@@ -196,7 +200,116 @@ def _cc_tool_activity(records: list[dict], results: dict[str, dict], cwd: str, h
                 activity.files_changed.append(_rel_path(path, cwd, home))
             elif name == "Bash" and _is_git_commit(arguments.get("command")):
                 activity.commits.extend(_git_commits(_result_text(result.get("content"))))
-    return tools, agents
+    return tools
+
+
+def _cc_subagents(directory: Path, session: Session, roots: list[tuple[Turn | None, list[dict]]],
+                  results: dict[str, dict], home: Path, tz: tzinfo, source: dict) -> None:
+    by_call: dict[str, Path] = {}
+    by_id = {path.stem.removeprefix("agent-"): path for path in sorted(directory.rglob("agent-*.jsonl"))}
+    by_name: dict[str, Path | None] = {}
+    for meta_path in sorted(directory.rglob("*.meta.json")):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            source["errors"].append(str(meta_path))
+            continue
+        tool_id = meta.get("toolUseId") if isinstance(meta, dict) else None
+        if not isinstance(meta, dict) or (tool_id is not None and not isinstance(tool_id, str)):
+            source["errors"].append(str(meta_path))
+            continue
+        path = meta_path.with_name(meta_path.name.removesuffix(".meta.json") + ".jsonl")
+        if tool_id:
+            by_call[tool_id] = path
+        if isinstance(name := meta.get("name"), str) and name:
+            by_name[name] = None if name in by_name else path
+
+    earliest = datetime.min.replace(tzinfo=tz)
+    launches: dict[Path, tuple[datetime, Turn | Path | None]] = {}
+    resumes: dict[Path, list[tuple[datetime, Turn | Path | None]]] = defaultdict(list)
+    pending: deque[Path] = deque()
+    discovered: set[Path] = set()
+
+    def register_calls(records: list[dict], tool_results: dict[str, dict], owner: Turn | Path | None) -> None:
+        for record in records:
+            if record.get("type") != "assistant":
+                continue
+            for block in record.get("message", {}).get("content", []):
+                if block.get("type") != "tool_use":
+                    continue
+                call = block.get("id", "")
+                name = block.get("name")
+                if name in ("Agent", "Task") and (path := by_call.get(call)) is not None:
+                    at = _parse_iso(record.get("timestamp") or "", tz) or earliest
+                    launches.setdefault(path, (at, owner))
+                elif name == "SendMessage" and (result := tool_results.get(call)) is not None and not result.get("is_error"):
+                    target = block.get("input", {}).get("to")
+                    path = (by_id.get(target) or by_name.get(target)) if isinstance(target, str) else None
+                    at = _parse_iso(record.get("timestamp") or "", tz)
+                    if path is None or path == owner or at is None:
+                        continue
+                    resumes[path].append((at, owner))
+                else:
+                    continue
+                if path not in discovered:
+                    discovered.add(path)
+                    pending.append(path)
+
+    for turn, records in roots:
+        register_calls(records, results, turn)
+
+    activity_by_child: dict[Path, tuple[str, list[tuple[datetime, Activity]]]] = {}
+    while pending:
+        path = pending.popleft()
+        try:
+            records, skipped = read_jsonl(path, _valid_cc_record, project_record=_cc_project_record)
+        except OSError:
+            source["errors"].append(str(path))
+            continue
+        source["files"] += 1
+        source["skippedLines"] += skipped
+        child_cwd = next((r["cwd"] for r in records if r.get("cwd")), session.cwd)
+        tool_results = _cc_tool_results(records)
+        register_calls(records, tool_results, path)
+        timed_activity: list[tuple[datetime, Activity]] = []
+        for record in records:
+            if record.get("type") != "assistant":
+                continue
+            activity = Activity()
+            _cc_tool_activity([record], tool_results, child_cwd, home, activity)
+            if activity.files_changed or activity.commits or activity.skills:
+                at = _parse_iso(record.get("timestamp") or "", tz) or earliest
+                timed_activity.append((at, activity))
+        activity_by_child[path] = child_cwd, timed_activity
+
+    for path, routes in resumes.items():
+        # A subagent reporting to its launcher does not redirect the launcher's work.
+        routes[:] = [(at, sender) for at, sender in routes
+                     if not isinstance(sender, Path) or sender not in launches or launches[sender][1] != path]
+        routes.sort(key=lambda route: route[0])
+
+    def owner_at(path: Path, at: datetime) -> Turn | None:
+        visited: set[tuple[Path, datetime]] = set()
+        while (path, at) not in visited:
+            visited.add((path, at))
+            routes = resumes.get(path, [])
+            index = bisect_right(routes, at, key=lambda route: route[0]) - 1
+            route = routes[index] if index >= 0 else launches.get(path)
+            if route is None:
+                break
+            at, owner = route
+            if not isinstance(owner, Path):
+                return owner
+            path = owner
+        return None
+
+    for path, (child_cwd, activity) in activity_by_child.items():
+        timestamps = [earliest, *(at for at, _ in resumes.get(path, []))]
+        if any(owner_at(path, at) is not None for at in timestamps):
+            session.subagent_count += 1
+        for at, item in activity:
+            if (owner := owner_at(path, at)) is not None:
+                owner.include(item, child_cwd, session.cwd, home)
 
 
 def load_cc_sessions(
@@ -225,11 +338,6 @@ def load_cc_sessions(
             if matches_project is None and not selected:
                 continue
             try:
-                if matches_project is None and since is not None and sess_file.stat().st_mtime < since.timestamp():
-                    continue
-            except OSError:
-                continue
-            try:
                 records, skipped = read_jsonl(sess_file, _valid_cc_record, project_record=_cc_project_record)
             except (OSError, PermissionError):
                 src["errors"].append(str(sess_file))
@@ -238,9 +346,14 @@ def load_cc_sessions(
             src["skippedLines"] += skipped
 
             root_records = [r for r in records if not r.get("isSidechain") and not r.get("teamName")]
-            cwd = next((value for r in root_records if (value := r.get("cwd")) and Path(value).is_absolute()), "")
+            cwd = next((value for r in root_records if (value := r.get("cwd")) and _session_path(value).is_absolute()), "")
             project_match = matches_project is not None and matches_project(cwd)
             if not selected or (since is None and not project_match):
+                continue
+            if not project_match and not any(
+                r.get("type") == "user" and (at := _parse_iso(r.get("timestamp") or "", tz)) is not None
+                and _in_time_range(at, since, until) for r in root_records
+            ):
                 continue
             if not cwd:
                 cwd = "/" + proj_dir.name.replace("-", "/")
@@ -259,57 +372,25 @@ def load_cc_sessions(
                     break
 
             sess = Session("claude-code", sid, title or sid, cwd, started_at=started_at)
-            sub_meta: dict[str, Path] = {}
-            for meta_path in sorted((proj_dir / sid / "subagents").rglob("*.meta.json")):
-                try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    src["errors"].append(str(meta_path))
-                    continue
-                tool_id = meta.get("toolUseId") if isinstance(meta, dict) else None
-                if isinstance(tool_id, str) and tool_id:
-                    sub_meta[tool_id] = meta_path.with_name(meta_path.name.removesuffix(".meta.json") + ".jsonl")
-                elif not isinstance(meta, dict) or tool_id is not None:
-                    src["errors"].append(str(meta_path))
-
             results = _cc_tool_results(root_records)
-            seen_children = set()
+            roots: list[tuple[Turn | None, list[dict]]] = []
             for prompt, trecs in _cc_turn_records(records):
                 r0 = trecs[0]
                 at = _parse_iso(r0.get("timestamp") or "", tz)
                 if at is None or not (project_match or _in_time_range(at, since, until)):
+                    roots.append((None, trecs))
                     continue
                 turn = Turn(at, prompt, _cc_last_text(trecs))
-                turn.tools, agents = _cc_tool_activity(trecs, results, cwd, home, turn)
-                pending = sorted(agents, reverse=True)
-                while pending:
-                    child_path = sub_meta.get(pending.pop())
-                    if child_path is None or child_path in seen_children:
-                        continue
-                    seen_children.add(child_path)
-                    try:
-                        child_records, skipped = read_jsonl(child_path, _valid_cc_record, project_record=_cc_project_record)
-                    except OSError:
-                        src["errors"].append(str(child_path))
-                        continue
-                    src["files"] += 1
-                    src["skippedLines"] += skipped
-                    sess.subagent_count += 1
-                    child = Activity()
-                    child_cwd = next((r["cwd"] for r in child_records if r.get("cwd")), cwd)
-                    _, descendants = _cc_tool_activity(child_records, _cc_tool_results(child_records),
-                                                       child_cwd, home, child)
-                    turn.include(child, child_cwd, cwd, home)
-                    pending.extend(sorted(descendants, reverse=True))
+                turn.tools = _cc_tool_activity(trecs, results, cwd, home, turn)
+                roots.append((turn, trecs))
                 sess.branch = r0.get("gitBranch") or None
-                turn.files_changed = list(dict.fromkeys(turn.files_changed))
-                turn.commits = list(dict.fromkeys(turn.commits))
                 sess.turns.append(turn)
                 if prompt.startswith("/"):
                     turn.skills.append(prompt.split()[0].lstrip("/"))
 
-            sess.skills = list(dict.fromkeys(skill for turn in sess.turns for skill in turn.skills))
             if sess.turns:
+                _cc_subagents(proj_dir / sid / "subagents", sess, roots, results, home, tz, src)
+                sess.skills = list(dict.fromkeys(skill for turn in sess.turns for skill in turn.skills))
                 sessions.append(sess)
 
     if src["errors"]:
