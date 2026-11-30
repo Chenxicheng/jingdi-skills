@@ -11,6 +11,16 @@ stdout 返回一行 JSON。成功时 `ok:true`，`data.path` 是可读取的 JSO
 - 默认写入临时 JSONL。`--out PATH` 指定输出路径，可原子替换旧摘要。开启打码时使用无敏感文本的路径。
 - `--no-redact` 关闭默认打码，用于排查误伤。
 
+## 项目归属
+
+按各 Agent 记录的 Session 工作目录识别项目。Git 子目录和 linked worktree 按仓库归组。非 Git 或已删除的目录按路径匹配。
+
+Codex 缺少初始目录时取首个记录的 `turn_context.cwd`。Claude Code 的编码目录名只用于展示。缺少可靠工作目录的 Session 仍可按时间查询。
+
+按名称查询时，先从会话来源查找项目名，再应用 `--session`。同名时 `error.nextStep` 列候选路径，未命中时可用已知路径重试。
+
+Git 元数据外置且日志只记录了 linked worktree 时，用主 checkout 的绝对路径查询整个仓库。
+
 ## 时间归属
 
 无偏移的输入时间沿用系统时区。Turn 按用户原话的时间归属，跨午夜的回复随原 Turn 输出。Subagent 并入父 Session，omp 只提取当前分支。
@@ -22,7 +32,8 @@ Codex 优先按原生父 Turn ID 归属子任务。缺少 ID 时按唯一匹配�
 ## 会话位置
 
 - Claude Code 使用 `CLAUDE_CONFIG_DIR/projects`，默认 `~/.claude/projects`。
-- omp 优先使用 `PI_CODING_AGENT_SESSION_DIR`。否则从当前 profile 的 `sessions` 目录读取，跟随 `PI_CONFIG_DIR`、默认 profile 的 `PI_CODING_AGENT_DIR` 或已启用的 `XDG_DATA_HOME`。
+- Codex 从 `CODEX_HOME` 下的 `sessions` 和 `archived_sessions` 读取，默认 `~/.codex`。
+- omp 从 `PI_CODING_AGENT_SESSION_DIR` 或当前 profile 的 `sessions` 读取，同时包含 GC 的 gzip 归档和 `custom-session-files` 注册的会话。目录跟随 `PI_CONFIG_DIR`、默认 profile 的 `PI_CODING_AGENT_DIR` 或已启用的 XDG 路径。
 
 ## JSONL
 
@@ -39,8 +50,9 @@ Codex 优先按原生父 Turn ID 归属子任务。缺少 ID 时按唯一匹配�
 | `type` | `"meta"` | 固定值 |
 | `schemaVersion` | int | 当前为 `1` |
 | `level` | string | `index` / `prompts` / `turns` |
-| `since` | ISO-8601 | 区间左端（含） |
-| `until` | ISO-8601 | 区间右端（不含） |
+| `since` | ISO-8601 \| null | 区间左端（含），仅按项目查时为 `null` |
+| `until` | ISO-8601 \| null | 区间右端（不含），仅按项目查时为 `null` |
+| `projectPath` | string（可选） | `--project` 解析后的项目目录绝对路径 |
 | `timezone` | string | 系统时区名，如 `Asia/Shanghai` |
 | `counts.sessions` | int | 输出的 Session 总数 |
 | `counts.turns` | int | 输出的 Turn 总数（index 级为 0） |
@@ -72,18 +84,18 @@ Codex 优先按原生父 Turn ID 归属子任务。缺少 ID 时按唯一匹配�
 | `recap` | string \| null | omp 专有；来自 `history.db`；其他 agent 无此字段 |
 | `project` | string | git 仓库根目录名；非 git 目录时取 cwd 目录名；worktree 归并到主仓库 |
 | `cwd` | string | Session 的工作目录绝对路径 |
-| `branch` | string \| null | git 分支。Claude Code：区间内末个 Turn 的 `gitBranch`；Codex：`session_meta.git.branch`；omp 及取不到时为 `null` |
+| `branch` | string \| null | Git 分支。Claude Code 取最后一个匹配 Turn 的 `gitBranch`，Codex 取 `session_meta.git.branch`，omp 及缺失时为 `null` |
 | `startedAt` | ISO-8601 \| null | Session 第一条记录的时间戳 |
-| `activeFrom` | ISO-8601 | 区间内首个 Turn 的时间戳。仅有待归属的子任务活动时取最早的子任务开始时间 |
-| `activeTo` | ISO-8601 | 区间内末个 Turn 的时间戳。仅有待归属的子任务活动时取最晚的子任务开始时间 |
-| `turnCount` | int | 区间内的 Turn 数 |
-| `firstPrompt` | string | 区间内首条用户原话，≤200 字；`turnCount` 为 0 时为空字符串 |
-| `skills` | string[] | 区间内 Turn 与待归属子任务的 Skill 名去重列表 |
-| `filesChanged` | string[] | 区间内 Turn 与待归属子任务改动文件的去重列表；cwd 下转为相对路径，主目录下可用 `~` 缩写 |
-| `commits` | string[] | 区间内 Turn 与待归属子任务的 commit 列表，格式 `[branch sha] subject` |
-| `mergedPullRequests` | object[]（可选） | 区间内 Turn 与待归属子任务的 PR 合并去重列表，每项包含 `repository`（字符串）和 `number`（整数）。目前从 Codex 记录的 GitHub 合并操作结果提取 |
+| `activeFrom` | ISO-8601 | 匹配 Turn 的最早时间。只有待归属子任务时取最早开始时间 |
+| `activeTo` | ISO-8601 | 匹配 Turn 的最晚时间。只有待归属子任务时取最晚开始时间 |
+| `turnCount` | int | 匹配的 Turn 数 |
+| `firstPrompt` | string | 首个匹配 Turn 的用户原话，≤200 字。`turnCount` 为 0 时为空字符串 |
+| `skills` | string[] | 匹配 Turn 与待归属子任务的 Skill 名去重列表 |
+| `filesChanged` | string[] | 匹配 Turn 与待归属子任务的改动文件去重列表。cwd 下转为相对路径，主目录下可用 `~` 缩写 |
+| `commits` | string[] | 匹配 Turn 与待归属子任务的 commit 列表，格式 `[branch sha] subject` |
+| `mergedPullRequests` | object[]（可选） | 匹配 Turn 与待归属子任务的 PR 合并去重列表，每项包含 `repository`（字符串）和 `number`（整数）。目前从 Codex 记录的 GitHub 合并操作结果提取 |
 | `subagentCount` | int | 折叠进本 Session 的 subagent 数量 |
-| `unassignedActivity` | object（可选） | 可确认父 Session、无法定位父 Turn 的 Codex 子任务活动。按子任务开始时间纳入区间。含 `filesChanged`、`commits`、`skills`、`mergedPullRequests` 和 `subagentCount`，已计入 Session 汇总 |
+| `unassignedActivity` | object（可选） | 可确认父 Session、无法定位父 Turn 的 Codex 子任务活动。按父 Session 的项目或子任务开始时间筛选，含 `filesChanged`、`commits`、`skills`、`mergedPullRequests` 和 `subagentCount`，已计入 Session 汇总 |
 
 ---
 

@@ -156,6 +156,10 @@ def _parse_iso(s: str, fallback_tz: tzinfo) -> datetime | None:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=fallback_tz)
 
 
+def _in_time_range(at: datetime, since: datetime | None, until: datetime | None) -> bool:
+    return since is not None and until is not None and since <= at < until
+
+
 def _to_local_iso(dt: datetime, tz: tzinfo) -> str:
     return dt.astimezone(tz).isoformat(timespec='seconds')
 
@@ -174,7 +178,7 @@ def _expand_home(value: str, home: Path) -> Path:
     return home / value[2:] if value.startswith("~/") else Path(value)
 
 
-def _omp_data_dir(home: Path) -> Path:
+def _omp_agent_dir(home: Path, xdg_home: str = "XDG_DATA_HOME") -> Path:
     profile = os.environ.get("OMP_PROFILE", os.environ.get("PI_PROFILE", "")).strip()
     if profile == "default" or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", profile) or profile.endswith("."):
         profile = ""
@@ -187,13 +191,32 @@ def _omp_data_dir(home: Path) -> Path:
         agent = Path(os.path.abspath(_expand_home(custom_agent, home)))
         if agent != Path(os.path.abspath(default_agent)):
             return agent
-    if (xdg_data := os.environ.get("XDG_DATA_HOME")) and sys.platform in ("darwin", "linux"):
-        xdg = _expand_home(xdg_data, home) / "omp"
+    if (xdg_root := os.environ.get(xdg_home)) and sys.platform in ("darwin", "linux"):
+        xdg = _expand_home(xdg_root, home) / "omp"
         if profile:
             xdg = xdg / "profiles" / profile
         if xdg.is_dir():
             return xdg
     return default_agent
+
+
+def _omp_registered_files(registry: Path) -> list[Path]:
+    paths = []
+    for marker in sorted(registry.glob("*")):
+        if not marker.is_file():
+            continue
+        try:
+            path = Path(marker.read_text(encoding="utf-8").strip())
+        except (OSError, UnicodeError):
+            continue
+        if path.is_absolute() and path.is_file():
+            paths.append(path)
+    return paths
+
+
+def _codex_home(home: Path) -> Path:
+    custom = os.environ.get("CODEX_HOME")
+    return _expand_home(custom, home) if custom else home / ".codex"
 
 
 def source_paths(home: Path, agent: str) -> tuple[Path, ...]:
@@ -202,8 +225,10 @@ def source_paths(home: Path, agent: str) -> tuple[Path, ...]:
         return ((_expand_home(config, home) if config else home / ".claude") / "projects",)
     if agent == "omp":
         sessions = os.environ.get("PI_CODING_AGENT_SESSION_DIR", "").strip()
-        return (_expand_home(sessions, home) if sessions else _omp_data_dir(home) / "sessions",)
-    return (home / ".codex/sessions", home / ".codex/archived_sessions")
+        active = _expand_home(sessions, home) if sessions else _omp_agent_dir(home) / "sessions"
+        return (active, active.parent / "archive/sessions", _omp_agent_dir(home, "XDG_STATE_HOME") / "custom-session-files")
+    codex_home = _codex_home(home)
+    return (codex_home / "sessions", codex_home / "archived_sessions")
 
 
 def _rel_path(abs_path: str, cwd: str, home: Path | None = None) -> str:
@@ -217,17 +242,47 @@ def _rel_path(abs_path: str, cwd: str, home: Path | None = None) -> str:
             return abs_path
 
 
-def _project_name(cwd: str) -> str:
+@dataclass(frozen=True, slots=True)
+class ProjectDirectory:
+    path: Path
+    name: str
+    git_common: Path | None = None
+    is_linked: bool = False
+
+    @property
+    def identity(self) -> tuple[bool, Path]:
+        return self.git_common is not None, self.git_common or self.path
+
+
+def _project_directory(cwd: str) -> ProjectDirectory | None:
     p = Path(cwd)
-    if p.exists():
+    if not p.is_absolute() or "\x00" in cwd:
+        return None
+    try:
+        resolved = p.resolve()
+    except (OSError, UnicodeError):
+        return None
+    if resolved.is_dir():
         try:
             result = subprocess.run(
-                ["git", "-C", str(p), "rev-parse",
-                 "--path-format=absolute", "--git-common-dir"],
+                ["git", "-C", str(resolved), "rev-parse", "--path-format=absolute",
+                 "--show-toplevel", "--git-dir", "--git-common-dir"],
                 capture_output=True, text=True, timeout=5,
+                env={key: value for key, value in os.environ.items() if key not in (
+                    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_IMPLICIT_WORK_TREE",
+                )},
             )
-            if result.returncode == 0:
-                return Path(result.stdout.strip()).parent.name
-        except Exception:
+            paths = result.stdout.splitlines()
+            if result.returncode == 0 and len(paths) == 3:
+                checkout, git_dir, common = map(Path, paths)
+                linked = git_dir != common
+                root = common.parent if linked and common.name == ".git" else checkout
+                return ProjectDirectory(root, root.name, common, linked)
+        except (OSError, UnicodeError, subprocess.SubprocessError):
             pass
-    return p.name
+    return ProjectDirectory(resolved, p.name)
+
+
+def _project_name(cwd: str, *, project_directory=_project_directory) -> str:
+    directory = project_directory(cwd)
+    return directory.name if directory is not None else Path(cwd).name

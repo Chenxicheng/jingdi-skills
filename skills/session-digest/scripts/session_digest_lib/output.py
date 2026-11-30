@@ -4,12 +4,16 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from datetime import datetime, tzinfo
 from functools import cache
 from pathlib import Path
 from shutil import copyfileobj
 
-from .common import Activity, Session, Turn, _home, _omp_data_dir, _project_name, _to_local_iso, source_paths
+from .common import (
+    Activity, Session, Turn, _codex_home, _home, _omp_agent_dir, _omp_registered_files, _project_name,
+    _to_local_iso, source_paths,
+)
 
 SCHEMA_VERSION = 1
 
@@ -143,10 +147,15 @@ def _is_existing_digest(path: Path) -> bool:
             meta = json.loads(stream.readline(1024 * 1024))
     except (UnicodeError, ValueError):
         return False
+    if not isinstance(meta, dict) or not {"since", "until"}.issubset(meta):
+        return False
+    since, until = meta["since"], meta["until"]
+    has_time = isinstance(since, str) and isinstance(until, str)
+    project_only = since is None and until is None and isinstance(meta.get("projectPath"), str)
     return (
-        isinstance(meta, dict) and meta.get("type") == "meta" and meta.get("schemaVersion") == SCHEMA_VERSION
+        meta.get("type") == "meta" and meta.get("schemaVersion") == SCHEMA_VERSION
         and meta.get("level") in ("index", "prompts", "turns")
-        and all(isinstance(meta.get(key), str) for key in ("since", "until", "timezone"))
+        and (has_time or project_only) and isinstance(meta.get("timezone"), str)
         and isinstance(meta.get("counts"), dict) and isinstance(meta.get("sources"), dict)
         and all(type(meta["counts"].get(key)) is int for key in ("sessions", "turns", "redactions"))
     )
@@ -160,9 +169,15 @@ def _publish_digest(rows, data: dict, out_path: str | None) -> str:
         resolved = target.resolve()
         home = _home()
         source_dirs = {root for agent in ("claude-code", "codex", "omp") for root in source_paths(home, agent)}
-        omp_data = _omp_data_dir(home)
+        omp_data = _omp_agent_dir(home)
         source_dirs.update((home / ".claude/projects", home / ".codex", home / ".omp/agent", omp_data / "sessions"))
-        if resolved == (omp_data / "history.db").resolve() or any(
+        registered = _omp_registered_files(source_paths(home, "omp")[2])
+        protected = {
+            (_codex_home(home) / "session_index.jsonl").resolve(),
+            (omp_data / "history.db").resolve(),
+            *(path.resolve() for path in registered),
+        }
+        if resolved in protected or any(
             resolved.is_relative_to(root.resolve()) for root in source_dirs
         ):
             raise OSError("output path must be outside session storage")
@@ -198,11 +213,13 @@ def _publish_digest(rows, data: dict, out_path: str | None) -> str:
             staging.unlink(missing_ok=True)
 
 
-def write_digest(sessions: list[Session], sources: dict, *, level: str, since: datetime,
-                 until: datetime, tz: tzinfo, redact: bool, out_path: str | None) -> dict:
-    """Write the metadata first, followed by rows from adapters' in-range turns."""
+def write_digest(sessions: list[Session], sources: dict, *, level: str, since: datetime | None,
+                 until: datetime | None, tz: tzinfo, redact: bool, out_path: str | None,
+                 project_path: Path | None = None, project_name: Callable[[str], str] | None = None) -> dict:
+    """Write the metadata first, followed by rows from matching sessions."""
     sessions.sort(key=lambda sess: sess.active_from)
-    project_name = cache(_project_name)
+    if project_name is None:
+        project_name = cache(_project_name)
     total_turns = total_redactions = 0
     with tempfile.SpooledTemporaryFile(max_size=1024 * 1024, mode="w+", encoding="utf-8") as rows:
         for sess in sessions:
@@ -219,13 +236,15 @@ def write_digest(sessions: list[Session], sources: dict, *, level: str, since: d
         data = {
             "schemaVersion": SCHEMA_VERSION,
             "level": level,
-            "since": _to_local_iso(since, tz),
-            "until": _to_local_iso(until, tz),
+            "since": _to_local_iso(since, tz) if since is not None else None,
+            "until": _to_local_iso(until, tz) if until is not None else None,
             "timezone": getattr(tz, "key", str(tz)),
             "counts": {"sessions": len(sessions), "turns": total_turns,
                        "redactions": total_redactions},
             "sources": sources,
         }
+        if project_path is not None:
+            data["projectPath"] = str(project_path)
         data, metadata_redactions = _redact_value(data, redact)
         data["counts"]["redactions"] += metadata_redactions
 

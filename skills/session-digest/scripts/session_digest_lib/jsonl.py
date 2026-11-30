@@ -1,6 +1,8 @@
-"""Read JSONL session files, including zstd archives."""
+"""Read JSONL session files, including gzip and zstd archives."""
 
+import gzip
 import json
+import zlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -11,6 +13,8 @@ except ImportError:
 
 
 def _open_jsonl(path: Path):
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
     if path.suffix == ".zst":
         if zstd is None:
             raise OSError("zstd unavailable")
@@ -21,7 +25,7 @@ def _open_jsonl(path: Path):
 def read_jsonl(path: Path, valid_record: Callable[[dict], bool] | None = None, *,
                project_record: Callable[[dict], dict] | None = None) -> tuple[list[dict], int]:
     records, skipped = [], 0
-    read_errors = (OSError, UnicodeError, EOFError)
+    read_errors = (OSError, UnicodeError, EOFError, zlib.error)
     if zstd is not None:
         read_errors += (zstd.ZstdError,)
     try:

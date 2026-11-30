@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from datetime import datetime, tzinfo
 from pathlib import Path
 
-from ..common import Activity, Session, Turn, _git_commits, _is_git_commit, _parse_iso, _rel_path, _result_text, source_paths
+from ..common import Activity, Session, Turn, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path, _result_text, source_paths
 from ..jsonl import read_jsonl
 
 _CC_SKIP_TAGS = re.compile(
@@ -200,10 +201,11 @@ def _cc_tool_activity(records: list[dict], results: dict[str, dict], cwd: str, h
 
 def load_cc_sessions(
     home: Path,
-    since: datetime,
-    until: datetime,
+    since: datetime | None,
+    until: datetime | None,
     session_filter: set | None,
     tz: tzinfo,
+    *, matches_project: Callable[[str], bool] | None = None,
 ) -> tuple[list[Session], dict]:
     src = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
     base = source_paths(home, "claude-code")[0]
@@ -219,10 +221,11 @@ def load_cc_sessions(
             if not sess_file.is_file():
                 continue
             sid = sess_file.stem
-            if session_filter and f"claude-code:{sid}" not in session_filter:
+            selected = not session_filter or f"claude-code:{sid}" in session_filter
+            if matches_project is None and not selected:
                 continue
             try:
-                if sess_file.stat().st_mtime < since.timestamp():
+                if matches_project is None and since is not None and sess_file.stat().st_mtime < since.timestamp():
                     continue
             except OSError:
                 continue
@@ -234,10 +237,11 @@ def load_cc_sessions(
             src["files"] += 1
             src["skippedLines"] += skipped
 
-            cwd = ""
-            for r in records:
-                if r.get("cwd"):
-                    cwd = r["cwd"]; break
+            root_records = [r for r in records if not r.get("isSidechain") and not r.get("teamName")]
+            cwd = next((value for r in root_records if (value := r.get("cwd")) and Path(value).is_absolute()), "")
+            project_match = matches_project is not None and matches_project(cwd)
+            if not selected or (since is None and not project_match):
+                continue
             if not cwd:
                 cwd = "/" + proj_dir.name.replace("-", "/")
 
@@ -268,13 +272,12 @@ def load_cc_sessions(
                 elif not isinstance(meta, dict) or tool_id is not None:
                     src["errors"].append(str(meta_path))
 
-            root_records = [r for r in records if not r.get("isSidechain") and not r.get("teamName")]
             results = _cc_tool_results(root_records)
             seen_children = set()
             for prompt, trecs in _cc_turn_records(records):
                 r0 = trecs[0]
                 at = _parse_iso(r0.get("timestamp") or "", tz)
-                if at is None or not (since <= at < until):
+                if at is None or not (project_match or _in_time_range(at, since, until)):
                     continue
                 turn = Turn(at, prompt, _cc_last_text(trecs))
                 turn.tools, agents = _cc_tool_activity(trecs, results, cwd, home, turn)

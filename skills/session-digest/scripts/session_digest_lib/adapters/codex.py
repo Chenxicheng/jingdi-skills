@@ -1,13 +1,16 @@
 """Codex session adapter for session_digest."""
 from __future__ import annotations
 
+import json
 import os
 import re
+from collections import Counter, defaultdict, deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 from pathlib import Path
 
-from ..common import Activity, Session, Turn, _git_commits, _is_git_commit, _parse_iso, _rel_path, source_paths
+from ..common import Activity, Session, Turn, _codex_home, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path, source_paths
 from ..jsonl import read_jsonl
 
 _CODEX_WRAP = re.compile(r'^\s*<([a-z_][\w-]*)(?:\s[^>]*)?>.*</\1>\s*$', re.S)
@@ -142,10 +145,120 @@ def _collect_activity(records: list[dict], cwd: str, home: Path, activity: Activ
     return tools
 
 
+def _task_starts(records: list[dict]) -> set[int]:
+    return {index for index, record in enumerate(records)
+            if record.get("type") == "event_msg" and record.get("payload", {}).get("type") == "task_started"}
+
+
+def _record_time(record: dict, tz: tzinfo) -> datetime:
+    stamp = record.get("timestamp")
+    return (_parse_iso(stamp, tz) if isinstance(stamp, str) else None) or datetime.min.replace(tzinfo=tz)
+
+
+def _merge_events(previous: list[dict], current: list[dict], tz: tzinfo) -> list[dict]:
+    if current[:len(previous)] == previous:
+        return current
+    if previous[:len(current)] == current:
+        return previous
+    copies = Counter(json.dumps(record, sort_keys=True) for record in previous)
+    merged = previous.copy()
+    for record in current:
+        key = json.dumps(record, sort_keys=True)
+        if copies[key]:
+            copies[key] -= 1
+        else:
+            merged.append(record)
+    return sorted(merged, key=lambda record: _record_time(record, tz))
+
+
+def _timed_prompt(record: dict, payload: dict, tz: tzinfo) -> tuple[datetime, str] | None:
+    text = _codex_user_text(payload)
+    at = _parse_iso(record.get("timestamp") or "", tz)
+    return (at, text) if at is not None and text else None
+
+
+def _user_turn_spans(records: list[dict], tz: tzinfo) -> Iterator[tuple[int, int, tuple[datetime, str], str | None]]:
+    starts = []
+    for index, record in enumerate(records):
+        payload = record.get("payload", {})
+        if (record.get("type") == "response_item" and payload.get("type") == "message"
+                and payload.get("role") == "user" and (prompt := _timed_prompt(record, payload, tz))):
+            item_id = payload.get("id")
+            starts.append((index, prompt, item_id if isinstance(item_id, str) else None))
+    for (start, key, item_id), end in zip(starts, [*(entry[0] for entry in starts[1:]), len(records)]):
+        yield start, end, key, item_id
+
+
+def _merge_unmarked_turns(leading: list[dict], groups: list[list[dict]], tz: tzinfo) -> None:
+    if not groups:
+        return
+    records_by_task = [leading, *groups]
+    opened = defaultdict(list)
+    unmarked = defaultdict(list)
+    for index, records in enumerate(records_by_task):
+        for position, (start, end, key, item_id) in enumerate(_user_turn_spans(records, tz)):
+            # A task marker identifies its opening prompt, even if later prompts lack markers.
+            spans = opened if index and not position else unmarked
+            spans[key].append(((index, start, end), item_id))
+
+    replacements: dict[tuple[int, int, int], list[dict]] = {}
+    for key, spans in unmarked.items():
+        owners = opened.get(key, [])
+        if len(spans) != 1 or len(owners) != 1:
+            continue
+        owner, owner_id = owners[0]
+        copy, copy_id = spans[0]
+        if owner_id and copy_id and owner_id != copy_id:
+            continue
+        group, start, end = owner
+        copy_group, copy_start, copy_end = copy
+        records = records_by_task[group]
+        fragment = records_by_task[copy_group]
+        events = _merge_events(records[start + 1:end], fragment[copy_start + 1:copy_end], tz)
+        replacements[owner] = [records[start], *events]
+        replacements[copy] = []
+    # Update from the end so earlier offsets still point to the same Turn.
+    for index, start, end in sorted(replacements, reverse=True):
+        records_by_task[index][start:end] = replacements[index, start, end]
+
+
+def _merge_rollouts(previous: list[dict], current: list[dict], tz: tzinfo) -> list[dict]:
+    if current[:len(previous)] == previous:
+        return current
+    if previous[:len(current)] == current:
+        return previous
+    leading: list[dict] = []
+    groups: list[list[dict]] = []
+    positions: dict[tuple[bool, str], deque[int]] = defaultdict(deque)
+    for is_primary, records in ((True, previous), (False, current)):
+        starts = sorted(_task_starts(records))
+        prefix = records[:starts[0]] if starts else records
+        leading = _merge_events(leading, prefix, tz)
+        for start, end in zip(starts, [*starts[1:], len(records)]):
+            group = records[start:end]
+            turn_id = group[0]["payload"].get("turn_id")
+            if turn_id:
+                key = (True, turn_id)
+            else:
+                prompt = next((record for record in group if record.get("type") == "response_item"
+                               and record.get("payload", {}).get("role") == "user"), group[0])
+                key = (False, json.dumps(prompt, sort_keys=True))
+            if not is_primary and positions.get(key):
+                index = positions[key].popleft()
+                existing = groups[index]
+                groups[index] = [existing[0], *_merge_events(existing[1:], group[1:], tz)]
+                continue
+            if is_primary:
+                positions[key].append(len(groups))
+            groups.append(group)
+    _merge_unmarked_turns(leading, groups, tz)
+    groups.sort(key=lambda group: _record_time(group[0], tz))
+    return [*leading, *(record for group in groups for record in group)]
+
+
 def _parse_tasks(records: list[dict], session: Session, child: bool, home: Path, tz: tzinfo) -> list[_Task]:
     tasks: list[_Task] = []
-    starts = {index for index, record in enumerate(records)
-              if record.get("type") == "event_msg" and record.get("payload", {}).get("type") == "task_started"}
+    starts = _task_starts(records)
     boundaries = sorted({0, *starts, len(records)})
     leading_skills: list[str] = []
     for start, end in zip(boundaries, boundaries[1:]):
@@ -171,9 +284,8 @@ def _parse_tasks(records: list[dict], session: Session, child: bool, home: Path,
                 active_skills = None
             if (record.get("type") == "response_item" and payload.get("type") == "message"
                     and payload.get("role") == "user"):
-                text = _codex_user_text(payload)
-                at = _parse_iso(record.get("timestamp") or "", tz)
-                if text and at is not None:
+                if prompt := _timed_prompt(record, payload, tz):
+                    at, text = prompt
                     active_skills, leading_skills = leading_skills, []
                     prompts.append((index, at, text, active_skills))
                 target = active_skills if active_skills is not None else leading_skills
@@ -258,10 +370,11 @@ def _parent_activity(tasks: list[_Task], child: _Task) -> Activity | None:
 
 def load_codex_sessions(
     home: Path,
-    since: datetime,
-    until: datetime,
+    since: datetime | None,
+    until: datetime | None,
     session_filter: set | None,
     tz: tzinfo,
+    *, matches_project: Callable[[str], bool] | None = None,
 ) -> tuple[list[Session], dict]:
     src = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
     roots = source_paths(home, "codex")
@@ -270,7 +383,7 @@ def load_codex_sessions(
         return [], src
 
     title_map: dict[str, str] = {}
-    index = home / ".codex/session_index.jsonl"
+    index = _codex_home(home) / "session_index.jsonl"
     if index.is_file():
         try:
             entries, _ = read_jsonl(index)
@@ -280,6 +393,8 @@ def load_codex_sessions(
                      if isinstance(entry.get("id"), str) and isinstance(entry.get("thread_name", ""), str)}
 
     records_by_id: dict[str, list[dict]] = {}
+    paths_by_id: dict[str, list[Path]] = {}
+    time_candidates: set[str] = set()
     metadata: dict[str, dict] = {}
     for root in roots:
         if not root.is_dir():
@@ -288,47 +403,87 @@ def load_codex_sessions(
             if not path.name.endswith((".jsonl", ".jsonl.zst")) or not path.is_file():
                 continue
             try:
-                if path.stat().st_mtime < since.timestamp():
+                if matches_project is None and since is not None and path.stat().st_mtime < since.timestamp():
                     continue
-                records, skipped = read_jsonl(path)
+                records, skipped = read_jsonl(path, _valid_codex_record)
             except OSError:
                 src["errors"].append(str(path))
                 continue
             src["files"] += 1
-            valid_records = [r for r in records if _valid_codex_record(r)]
-            src["skippedLines"] += skipped + len(records) - len(valid_records)
-            meta = next((r["payload"] for r in valid_records
+            src["skippedLines"] += skipped
+            meta = next((r["payload"] for r in records
                          if r.get("type") == "session_meta"), {})
             sid = meta.get("id")
             if not sid:
                 continue
-            metadata.setdefault(sid, meta)
-            current = [r for r in valid_records if r.get("type") != "session_meta"]
-            previous = records_by_id.get(sid)
-            if previous is None or current[:len(previous)] == previous:
-                records_by_id[sid] = current
-            elif previous[:len(current)] != current:
-                previous.extend(current)
+            session_meta = metadata.setdefault(sid, {key: meta[key] for key in (
+                "cwd", "timestamp", "git", "thread_source", "parent_thread_id") if key in meta})
+            if not Path(session_meta.get("cwd", "")).is_absolute():
+                context_cwd = next((cwd for r in records if r.get("type") == "turn_context"
+                                    and isinstance(cwd := r.get("payload", {}).get("cwd"), str)
+                                    and Path(cwd).is_absolute()), "")
+                header_cwd = meta.get("cwd", "")
+                session_meta["cwd"] = header_cwd if Path(header_cwd).is_absolute() else context_cwd
+            if matches_project is None:
+                current = [r for r in records if r.get("type") != "session_meta"]
+                previous = records_by_id.get(sid)
+                records_by_id[sid] = current if previous is None else _merge_rollouts(previous, current, tz)
+                continue
+
+            paths_by_id.setdefault(sid, []).append(path)
+            if since is not None and sid not in time_candidates:
+                timestamps = [meta.get("timestamp", "")]
+                timestamps.extend(r.get("timestamp", "") for r in records
+                                  if r.get("payload", {}).get("type") == "task_started"
+                                  or r.get("payload", {}).get("role") == "user")
+                if any(_in_time_range(at, since, until) for stamp in timestamps
+                       if isinstance(stamp, str) and (at := _parse_iso(stamp, tz)) is not None):
+                    time_candidates.add(sid)
 
     children: dict[str, list[str]] = {}
     for sid, meta in metadata.items():
         if meta.get("thread_source") == "subagent" and meta.get("parent_thread_id"):
             children.setdefault(meta["parent_thread_id"], []).append(sid)
+    for sid in tuple(time_candidates):
+        while metadata[sid].get("thread_source") == "subagent":
+            parent_id = metadata[sid].get("parent_thread_id")
+            if parent_id not in metadata or parent_id in time_candidates:
+                break
+            time_candidates.add(parent_id)
+            sid = parent_id
 
-    def parse_session(sid: str) -> tuple[Session, list[_Task]]:
+    def parse_session(sid: str, project_match: bool) -> tuple[Session, list[_Task]]:
         meta = metadata[sid]
         is_child = meta.get("thread_source") == "subagent"
         parent = Session("codex", sid, title_map.get(sid) or sid, meta.get("cwd", ""),
                          branch=(meta.get("git") or {}).get("branch"),
                          started_at=_parse_iso(meta.get("timestamp", ""), tz))
-        tasks = _parse_tasks(records_by_id.pop(sid), parent, is_child, home, tz)
+        if matches_project is None:
+            session_records = records_by_id.pop(sid)
+        else:
+            session_records = []
+            for path in paths_by_id[sid]:
+                try:
+                    current, _ = read_jsonl(path, _valid_codex_record)
+                except OSError:
+                    src["errors"].append(str(path))
+                    continue
+                file_id = next((r["payload"]["id"] for r in current if r.get("type") == "session_meta"), None)
+                if file_id != sid:
+                    src["errors"].append(str(path))
+                    continue
+                current = [r for r in current if r.get("type") != "session_meta"]
+                session_records = _merge_rollouts(session_records, current, tz)
+        tasks = _parse_tasks(session_records, parent, is_child, home, tz)
+        del session_records
         parent.turns = [turn for task in tasks for turn in task.turns]
+        parent.turns.sort(key=lambda turn: turn.at)
         for child_id in children.get(sid, []):
-            child, child_tasks = parse_session(child_id)
+            child, child_tasks = parse_session(child_id, project_match)
             for task in child_tasks:
                 activity = _parent_activity(tasks, task)
                 if activity is None or (not isinstance(activity, Turn) and not is_child):
-                    if task.at is None or not since <= task.at < until:
+                    if task.at is None or not (project_match or _in_time_range(task.at, since, until)):
                         continue
                     parent.unassigned_times.append(task.at)
                     activity = parent.unassigned_activity
@@ -345,10 +500,14 @@ def load_codex_sessions(
     for sid, meta in metadata.items():
         if meta.get("thread_source") == "subagent":
             continue
+        project_match = matches_project is not None and matches_project(meta.get("cwd", ""))
         if session_filter and f"codex:{sid}" not in session_filter:
             continue
-        session, _ = parse_session(sid)
-        session.turns = [turn for turn in session.turns if since <= turn.at < until]
+        if matches_project is not None and not project_match and sid not in time_candidates:
+            continue
+        session, _ = parse_session(sid, project_match)
+        if not project_match:
+            session.turns = [turn for turn in session.turns if _in_time_range(turn.at, since, until)]
         activities = [*session.turns, session.unassigned_activity]
         session.skills = list(dict.fromkeys(skill for activity in activities for skill in activity.skills))
         session.subagent_count = len(set().union(*(activity.subagents for activity in activities)))

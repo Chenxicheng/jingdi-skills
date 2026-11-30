@@ -16,10 +16,10 @@ SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "session_digest.py
 PROJ_CWD = "/workspace/myproject"
 
 
-def run(args: list, home: Path | None = None, timeout=30):
+def run(args: list, home: Path | None = None, timeout=30, **env_overrides):
     """Run session_digest.py and return (stdout, stderr, returncode)."""
     with (nullcontext(home) if home is not None else tempfile.TemporaryDirectory()) as test_home:
-        env = fixture_env(HOME=str(test_home), TMPDIR=str(test_home), TZ="Asia/Shanghai")
+        env = fixture_env(HOME=str(test_home), TMPDIR=str(test_home), TZ="Asia/Shanghai", **env_overrides)
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(SCRIPT)] + args,
             capture_output=True, text=True, timeout=timeout, env=env,

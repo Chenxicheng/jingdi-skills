@@ -4,12 +4,16 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+from collections.abc import Callable
 from contextlib import closing
 from datetime import datetime, tzinfo
 from pathlib import Path
 from urllib.parse import quote_from_bytes
 
-from ..common import Session, Turn, _git_commits, _is_git_commit, _omp_data_dir, _parse_iso, _rel_path, _result_text, source_paths
+from ..common import (
+    Session, Turn, _git_commits, _in_time_range, _is_git_commit, _omp_agent_dir, _omp_registered_files,
+    _parse_iso, _rel_path, _result_text, source_paths,
+)
 from ..jsonl import read_jsonl
 
 _OMP_SKILL_PATH = re.compile(r'(?:^|/)([\w-]+)/SKILL\.md$')
@@ -56,19 +60,20 @@ def _omp_project_record(record: dict) -> dict:
 
 def load_omp_sessions(
     home: Path,
-    since: datetime,
-    until: datetime,
+    since: datetime | None,
+    until: datetime | None,
     session_filter: set | None,
     tz: tzinfo,
+    *, matches_project: Callable[[str], bool] | None = None,
 ) -> tuple[list[Session], dict]:
     src = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
-    base = source_paths(home, "omp")[0]
-    if not base.is_dir():
+    base, archive, registry = source_paths(home, "omp")
+    if not any(root.is_dir() for root in (base, archive, registry)):
         src["status"] = "absent"
         return [], src
 
     recap_map: dict[str, str] = {}
-    db_path = _omp_data_dir(home) / "history.db"
+    db_path = _omp_agent_dir(home) / "history.db"
     if db_path.is_file():
         try:
             encoded_path = quote_from_bytes(os.fsencode(db_path.resolve().as_posix()), safe="/:")
@@ -78,11 +83,15 @@ def load_omp_sessions(
             pass
 
     sessions: list[Session] = []
-    for sess_file in sorted([*base.glob("*.jsonl"), *base.glob("*/*.jsonl")]):
+    active = sorted([*base.glob("*.jsonl"), *base.glob("*/*.jsonl")])
+    archived = sorted([*archive.glob("*.jsonl.gz"), *archive.glob("*/*.jsonl.gz")])
+    candidates = dict.fromkeys([*active, *_omp_registered_files(registry), *archived])
+    seen_ids: set[str] = set()
+    for sess_file in candidates:
         if not sess_file.is_file():
             continue
         try:
-            if sess_file.stat().st_mtime < since.timestamp():
+            if matches_project is None and since is not None and sess_file.stat().st_mtime < since.timestamp():
                 continue
         except OSError:
             continue
@@ -120,8 +129,13 @@ def load_omp_sessions(
         if sess_rec is None:
             continue
         sid = sess_rec.get("id", sess_file.stem)
+        if sid in seen_ids:
+            continue
         cwd = sess_rec.get("cwd", "")
+        project_match = matches_project is not None and matches_project(cwd)
         if session_filter and f"omp:{sid}" not in session_filter:
+            continue
+        if since is None and not project_match:
             continue
 
         slot = next((r for r in records if r.get("type") == "title"), None)
@@ -180,7 +194,7 @@ def load_omp_sessions(
             user_entries.append((pos, at, prompt))
 
         for i, (start, at, prompt) in enumerate(user_entries):
-            if not (since <= at < until):
+            if not (project_match or _in_time_range(at, since, until)):
                 continue
             end = user_entries[i + 1][0] if i + 1 < len(user_entries) else len(branch_records)
             trecs = branch_records[start:end]
@@ -238,6 +252,7 @@ def load_omp_sessions(
             sess.turns.append(Turn(at, prompt, reply, tools, files, list(dict.fromkeys(commits))))
 
         if sess.turns:
+            seen_ids.add(sid)
             sessions.append(sess)
 
     if src["errors"]:

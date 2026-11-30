@@ -37,10 +37,11 @@ class RegressionTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, f.fixture_env(), clear=True))
         self.home = Path(self.temp.name)
 
-    def cli(self, *args):
+    def cli(self, *args, with_time=True):
+        time_args = ("--since", "2026-11-14", "--until", "2026-11-15") if with_time else ()
         result = subprocess.run(
             [sys.executable, "-I", "-B", str(ROOT / "scripts/session_digest.py"),
-             "--since", "2026-11-14", "--until", "2026-11-15",
+             *time_args,
              "--out", str(self.home / "result.jsonl"), *args],
             env={**os.environ, "HOME": str(self.home), "TZ": "Asia/Shanghai"},
             capture_output=True, text=True, timeout=30,
@@ -54,9 +55,9 @@ class RegressionTests(unittest.TestCase):
             rows = [json.loads(line) for line in Path(contract["data"]["path"]).read_text().splitlines()]
         return contract, rows
 
-    def codex(self, sid, records, parent=None, timestamp=f.T_D14_08, compressed=False):
+    def codex(self, sid, records, parent=None, timestamp=f.T_D14_08, compressed=False, cwd=CWD):
         path = self.home / ".codex/sessions" / f"rollout-{sid}.jsonl"
-        metadata = f.codex_meta(sid, timestamp, CWD,
+        metadata = f.codex_meta(sid, timestamp, cwd,
                                 thread_source="subagent" if parent else "user",
                                 parent_thread_id=parent)
         if compressed:
@@ -457,6 +458,73 @@ class RegressionTests(unittest.TestCase):
                 self.assertEqual(data["counts"]["sessions"], 2)
                 self.assertEqual(resolve.call_count, run)
 
+    def test_project_query_unions_turns_from_all_agents_and_respects_session_filter(self):
+        root = self.home / "repo"
+        f.make_git_repo(root)
+        subdir = root / "src"
+        subdir.mkdir()
+        worktree = f.make_git_worktree(root, self.home / "linked")
+        other = str(self.home / "deleted-other")
+        for timestamp in (f.T_BEFORE, f.T_D14_08):
+            self.codex(f"other-{timestamp[11:13]}", [f._cri("user", "other", timestamp)], cwd=other)
+        selected = self.codex("linked", [f._cri("user", "old Codex", f.T_BEFORE),
+                                         f._cri("user", "new Codex", f.T_D14_08)], cwd=str(worktree))
+        claude = self.home / ".claude/projects/encoded/claude.jsonl"
+        f._w(claude, [
+            f.cc_user("old Claude", f.T_BEFORE, cwd=str(subdir)),
+        ])
+        omp = self.home / ".omp/agent/sessions/omp.jsonl"
+        f._w(omp, [
+            f.omp_session_entry("omp", f.T_BEFORE, str(root)),
+            f.omp_msg("user", "old omp", "1", None, f.T_BEFORE),
+        ])
+        old_mtime = SINCE.timestamp() - 86400
+        for path in (selected, claude, omp):
+            os.utime(path, (old_mtime, old_mtime))
+
+        contract, rows = self.cli("--project", "repo", "--level", "turns")
+        self.assertTrue(contract["ok"], contract)
+        self.assertEqual(contract["data"]["projectPath"], str(root.resolve()))
+        self.assertCountEqual([row["prompt"] for row in rows if row["type"] == "turn"],
+                              ["old Codex", "new Codex", "old Claude", "old omp", "other"])
+        project_only, rows = self.cli("--project", str(worktree), "--level", "prompts", with_time=False)
+        self.assertTrue(project_only["ok"], project_only)
+        self.assertEqual(rows[0]["projectPath"], str(root.resolve()))
+        self.assertIsNone(rows[0]["since"])
+        self.assertIsNone(rows[0]["until"])
+        self.assertEqual(rows[0]["counts"]["turns"], 4)
+        filtered, rows = self.cli("--project", str(root), "--session", "codex:linked")
+        self.assertTrue(filtered["ok"], filtered)
+        self.assertEqual([(row["id"], row["turnCount"]) for row in rows[1:]], [("linked", 2)])
+
+    def test_project_name_disambiguates_deleted_paths_and_ignores_inferred_cwd(self):
+        a, b = (self.home / prefix / "same-name" for prefix in ("a", "b"))
+        for sid, path in (("a", a), ("b", b)):
+            self.codex(sid, [f._cri("user", sid, f.T_D14_08)], cwd=str(path))
+        f._w(self.home / ".claude/projects" / f._encode_cwd(str(a)) / "unknown.jsonl", [
+            f.cc_user("missing cwd", f.T_D14_08),
+        ])
+        ambiguous, _ = self.cli("--project", "same-name", with_time=False)
+        self.assertFalse(ambiguous["ok"])
+        for path in (a, b):
+            self.assertIn(str(path.resolve()), ambiguous["error"]["nextStep"])
+        exact, rows = self.cli("--project", str(a), with_time=False)
+        self.assertTrue(exact["ok"], exact)
+        self.assertEqual([row["id"] for row in rows[1:]], ["a"])
+        time_only, rows = self.cli()
+        self.assertTrue(time_only["ok"], time_only)
+        self.assertNotIn("projectPath", rows[0])
+        self.assertIn("unknown", [row["id"] for row in rows[1:]])
+
+    def test_project_query_rejects_incomplete_dates_and_unknown_name(self):
+        for args in (("--project", CWD, "--since", "2026-11-14"),
+                     ("--project", CWD, "--until", "2026-11-15"),
+                     ("--project", "no-such-project"), ("--project", "")):
+            with self.subTest(args=args):
+                contract, _ = self.cli(*args, with_time=False)
+                self.assertFalse(contract["ok"])
+                self.assertIn("nextStep", contract["error"])
+
     def test_codex_subagent_folds_across_midnight_and_drilldown(self):
         self.codex("parent", [f._cri("user", "first turn", f.T_D14_08),
                               f._cri("user", "night turn", f.T_D14_23),
@@ -661,16 +729,13 @@ class RegressionTests(unittest.TestCase):
 
     def test_codex_unreadable_file_reports_source_error(self):
         self.codex("readable", [f._cri("user", "keep this", f.T_D14_08)])
-        self.codex("unreadable", [])
-        def read(path):
-            if "unreadable" in path.name:
-                raise PermissionError("synthetic read failure")
-            return read_jsonl(path)
-        with patch("session_digest_lib.adapters.codex.read_jsonl", side_effect=read):
-            sessions, src = load_codex_sessions(self.home, SINCE, UNTIL, None, f.TZ8)
-        self.assertEqual([s.id for s in sessions], ["readable"])
+        damaged = self.codex("unreadable", [])
+        damaged.write_bytes(b"\xff\n")
+        contract, rows = self.cli()
+        self.assertEqual([row["id"] for row in rows[1:]], ["readable"])
+        src = contract["data"]["sources"]["codex"]
         self.assertEqual(src["status"], "error")
-        self.assertEqual(len(src["errors"]), 1)
+        self.assertEqual(src["errors"], [str(damaged)])
 
 
 if __name__ == "__main__":
