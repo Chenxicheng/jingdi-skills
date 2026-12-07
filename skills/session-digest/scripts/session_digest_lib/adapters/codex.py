@@ -10,7 +10,8 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 
 from ..common import Activity, Session, Turn, _codex_home, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path, _session_path, source_paths
-from ..jsonl import read_jsonl
+from ..file_index import FileIndex
+from ..jsonl import Source, read_jsonl
 
 _CODEX_WRAP = re.compile(
     r'^\s*<(environment_context|hook_prompt|skill|send_user_message_question_reply'
@@ -452,6 +453,29 @@ def _parent_activity(tasks: list[_Task], child: _Task) -> Activity | None:
     return nearest_turns[0] if len(nearest_turns) == 1 else None
 
 
+def _index_record(record: dict) -> dict | None:
+    kind, payload = record.get("type"), record.get("payload", {})
+    if kind == "session_meta":
+        meta = {key: payload[key] for key in ("id", "cwd", "timestamp", "parent_thread_id") if key in payload}
+        meta["is_subagent"] = payload.get("thread_source") == "subagent"
+        meta["branch"] = (payload.get("git") or {}).get("branch")
+        return {"meta": meta, "at": meta.get("timestamp")}
+    stamp = record.get("timestamp") if (
+        payload.get("type") == "task_started" or payload.get("role") == "user" or _native_user_item(record)
+    ) else None
+    if kind == "turn_context" and isinstance(cwd := payload.get("cwd"), str) and _session_path(cwd).is_absolute():
+        return {"cwd": cwd, "at": stamp}
+    return {"at": stamp} if isinstance(stamp, str) else None
+
+
+def _index_summary(records: list[dict]) -> dict:
+    return {
+        "meta": next((r["meta"] for r in records if "meta" in r), {}),
+        "context_cwd": next((r["cwd"] for r in records if "cwd" in r), ""),
+        "times": list(dict.fromkeys(stamp for r in records if isinstance(stamp := r.get("at"), str))),
+    }
+
+
 def load_codex_sessions(
     home: Path,
     since: datetime | None,
@@ -460,7 +484,7 @@ def load_codex_sessions(
     tz: tzinfo,
     *, matches_project: Callable[[str], bool] | None = None,
 ) -> tuple[list[Session], dict]:
-    src = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
+    src = Source()
     roots = source_paths(home, "codex")
     if not any(root.is_dir() for root in roots):
         src["status"] = "absent"
@@ -479,62 +503,35 @@ def load_codex_sessions(
     paths_by_id: dict[str, list[Path]] = {}
     time_candidates: set[str] = set()
     metadata: dict[str, dict] = {}
-    file_has_time_match = False
-
-    def index_record(record: dict) -> dict | None:
-        nonlocal file_has_time_match
-        kind = record.get("type")
-        payload = record.get("payload", {})
-        if since is not None and not file_has_time_match:
-            if kind == "session_meta":
-                stamp = payload.get("timestamp")
-            elif payload.get("type") == "task_started" or payload.get("role") == "user" or _native_user_item(record):
-                stamp = record.get("timestamp")
-            else:
-                stamp = None
-            if isinstance(stamp, str) and (at := _parse_iso(stamp, tz)) is not None:
-                file_has_time_match = _in_time_range(at, since, until)
-        if kind == "session_meta":
-            return record
-        if kind == "turn_context" and isinstance(cwd := payload.get("cwd"), str) and _session_path(cwd).is_absolute():
-            return {"type": kind, "payload": {"cwd": cwd}}
-        return None
-
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for path in sorted(root.rglob("rollout-*")):
+    with FileIndex(home, "codex") as file_index:
+        for path in (path for root in roots if root.is_dir() for path in sorted(root.rglob("rollout-*"))):
             if not path.name.endswith((".jsonl", ".jsonl.zst")) or not path.is_file():
                 continue
-            file_has_time_match = False
-            try:
-                records, skipped = read_jsonl(path, _valid_codex_record, project_record=index_record)
-            except OSError:
-                src["errors"].append(str(path))
+            indexed = file_index.inspect(path, src, _valid_codex_record, _index_summary, project_record=_index_record)
+            if indexed is None:
                 continue
-            src["files"] += 1
-            src["skippedLines"] += skipped
-            meta = next((r["payload"] for r in records
-                         if r.get("type") == "session_meta"), {})
+            summary, _ = indexed
+            meta = summary["meta"]
             sid = meta.get("id")
             if not sid:
                 continue
-            session_meta = metadata.setdefault(sid, {key: meta[key] for key in (
-                "cwd", "timestamp", "git", "thread_source", "parent_thread_id") if key in meta})
+            session_meta = metadata.setdefault(sid, meta.copy())
             if not _session_path(session_meta.get("cwd", "")).is_absolute():
-                context_cwd = next((r["payload"]["cwd"] for r in records if r.get("type") == "turn_context"), "")
                 header_cwd = meta.get("cwd", "")
-                session_meta["cwd"] = header_cwd if _session_path(header_cwd).is_absolute() else context_cwd
+                session_meta["cwd"] = header_cwd if _session_path(header_cwd).is_absolute() else summary["context_cwd"]
             paths_by_id.setdefault(sid, []).append(path)
-            if file_has_time_match:
+            if since is not None and sid not in time_candidates and any(
+                (at := _parse_iso(stamp, tz)) is not None and _in_time_range(at, since, until)
+                for stamp in summary["times"]
+            ):
                 time_candidates.add(sid)
 
     children: dict[str, list[str]] = {}
     for sid, meta in metadata.items():
-        if meta.get("thread_source") == "subagent" and meta.get("parent_thread_id"):
+        if meta["is_subagent"] and meta.get("parent_thread_id"):
             children.setdefault(meta["parent_thread_id"], []).append(sid)
     for sid in tuple(time_candidates):
-        while metadata[sid].get("thread_source") == "subagent":
+        while metadata[sid]["is_subagent"]:
             parent_id = metadata[sid].get("parent_thread_id")
             if parent_id not in metadata or parent_id in time_candidates:
                 break
@@ -543,9 +540,9 @@ def load_codex_sessions(
 
     def parse_session(sid: str, project_match: bool) -> tuple[Session, list[_Task]]:
         meta = metadata[sid]
-        is_child = meta.get("thread_source") == "subagent"
+        is_child = meta["is_subagent"]
         parent = Session("codex", sid, title_map.get(sid) or sid, meta.get("cwd", ""),
-                         branch=(meta.get("git") or {}).get("branch"),
+                         branch=meta["branch"],
                          started_at=_parse_iso(meta.get("timestamp", ""), tz))
         session_records = []
         paginated_calls: set[_ExecCall] = set()
@@ -553,11 +550,11 @@ def load_codex_sessions(
             try:
                 current, _ = read_jsonl(path, _valid_codex_record)
             except OSError:
-                src["errors"].append(str(path))
+                src.error(path)
                 continue
             header = next((r["payload"] for r in current if r.get("type") == "session_meta"), {})
             if header.get("id") != sid:
-                src["errors"].append(str(path))
+                src.error(path)
                 continue
             current = [r for r in current if r.get("type") != "session_meta"]
             if header.get("history_mode") == "paginated":
@@ -587,7 +584,7 @@ def load_codex_sessions(
 
     sessions = []
     for sid, meta in metadata.items():
-        if meta.get("thread_source") == "subagent":
+        if meta["is_subagent"]:
             continue
         project_match = matches_project is not None and matches_project(meta.get("cwd", ""))
         if session_filter and f"codex:{sid}" not in session_filter:
@@ -602,6 +599,4 @@ def load_codex_sessions(
         session.subagent_count = len(set().union(*(activity.subagents for activity in activities)))
         if session.turns or session.unassigned_times:
             sessions.append(session)
-    if src["errors"]:
-        src["status"] = "error"
     return sessions, src

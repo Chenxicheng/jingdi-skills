@@ -15,6 +15,7 @@ from .common import (
     Activity, Session, SubagentRun, Turn, _codex_home, _home, _omp_agent_dir, _omp_registered_files, _project_name,
     _to_local_iso, source_paths,
 )
+from .file_index import index_directory
 
 SCHEMA_VERSION = 1
 
@@ -218,7 +219,7 @@ def _publish_digest(rows, data: dict, out_path: str | None) -> str:
         source_dirs = {root for agent in ("claude-code", "codex", "omp", "aipro") for root in source_paths(home, agent)}
         omp_data = _omp_agent_dir(home)
         source_dirs.update((home / ".claude/projects", home / ".codex", home / ".omp/agent", omp_data / "sessions",
-                            home / ".aipro"))
+                            home / ".aipro", index_directory(home)))
         registered = _omp_registered_files(source_paths(home, "omp")[2])
         protected = {
             (_codex_home(home) / "session_index.jsonl").resolve(),

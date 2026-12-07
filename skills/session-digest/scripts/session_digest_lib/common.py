@@ -6,7 +6,7 @@ import re
 import shlex
 import subprocess
 import sys
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -70,30 +70,27 @@ class Turn(Activity):
         super().__init__(files_changed or [], commits or [], skills or [])
 
 
+@dataclass(slots=True, eq=False)
 class Session:
-    __slots__ = ("agent", "id", "title", "recap", "cwd", "branch",
-                 "started_at", "turns", "subagent_count", "skills",
-                 "unassigned_activity", "unassigned_times", "status", "ended_at", "last_event_at")
+    agent: str
+    sid: InitVar[str]
+    title: str
+    cwd: str
+    branch: str | None = None
+    started_at: datetime | None = None
+    recap: str | None = None
+    turns: list[Turn] = field(default_factory=list, init=False)
+    subagent_count: int = field(default=0, init=False)
+    skills: list[str] = field(default_factory=list, init=False)
+    unassigned_activity: Activity = field(default_factory=Activity, init=False)
+    unassigned_times: list[datetime] = field(default_factory=list, init=False)
+    status: str | None = field(default=None, init=False)
+    ended_at: datetime | None = field(default=None, init=False)
+    last_event_at: datetime | None = field(default=None, init=False)
+    id: str = field(init=False)
 
-    def __init__(self, agent: str, sid: str, title: str, cwd: str,
-                 branch: str | None = None,
-                 started_at: datetime | None = None,
-                 recap: str | None = None):
-        self.agent          = agent
-        self.id             = sid
-        self.title          = title
-        self.recap          = recap
-        self.cwd            = cwd
-        self.branch         = branch
-        self.started_at     = started_at
-        self.turns: list[Turn] = []
-        self.subagent_count = 0
-        self.skills: list[str] = []
-        self.unassigned_activity = Activity()
-        self.unassigned_times: list[datetime] = []
-        self.status: str | None = None
-        self.ended_at: datetime | None = None
-        self.last_event_at: datetime | None = None
+    def __post_init__(self, sid: str):
+        self.id = sid
 
     @property
     def active_from(self) -> datetime:
@@ -158,18 +155,15 @@ def _is_git_commit(command) -> bool:
 
 def _sys_tz() -> tzinfo:
     name = os.environ.get("TZ", "").lstrip(":")
-    if name:
-        try:
-            return ZoneInfo(name)
-        except (ZoneInfoNotFoundError, ValueError):
-            return datetime.now().astimezone().tzinfo or timezone.utc
     localtime = Path("/etc/localtime")
     try:
+        if name:
+            return ZoneInfo(name)
         resolved = str(localtime.resolve())
         name = resolved.split("/zoneinfo/", 1)[-1] if "/zoneinfo/" in resolved else "local"
         with localtime.open("rb") as stream:
             return ZoneInfo.from_file(stream, key=name)
-    except (OSError, ValueError):
+    except (OSError, ValueError, ZoneInfoNotFoundError):
         return datetime.now().astimezone().tzinfo or timezone.utc
 
 

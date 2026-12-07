@@ -31,7 +31,7 @@ def read_jsonl(path: Path, valid_record: Callable[[dict], bool] | None = None, *
     try:
         with _open_jsonl(path) as fh:
             for line in fh:
-                if not line.strip():
+                if line.isspace():
                     continue
                 try:
                     record = json.loads(line)
@@ -47,3 +47,23 @@ def read_jsonl(path: Path, valid_record: Callable[[dict], bool] | None = None, *
     except read_errors as exc:
         raise OSError(f"cannot read session file: {path}") from exc
     return records, skipped
+
+
+class Source(dict):
+    def __init__(self):
+        super().__init__(status="ok", files=0, skippedLines=0, errors=[])
+
+    def error(self, path: Path | str) -> None:
+        self["status"] = "error"
+        self["errors"].append(str(path))
+
+    def read(self, path: Path, valid_record: Callable[[dict], bool] | None = None, *,
+             project_record: Callable[[dict], dict | None] | None = None, count_file: bool = True) -> list[dict] | None:
+        try:
+            records, skipped = read_jsonl(path, valid_record, project_record=project_record)
+        except OSError:
+            self.error(path)
+            return None
+        self["files"] += count_file
+        self["skippedLines"] += skipped
+        return records

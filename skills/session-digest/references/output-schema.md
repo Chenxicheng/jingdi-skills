@@ -36,8 +36,10 @@ stdout 返回一行 JSON。以 `ok` 判断查询结果，`ok:false` 时退出码
 |---|---|
 | `status` | `ok`、`absent`（来源目录不存在）或 `error` |
 | `scanned`（可选） | `false` 表示来源被跳过，`files` 和 `skippedLines` 均为 `0`。按项目名下钻可能扫描其他来源以消歧 |
-| `files` | 成功读取的会话日志文件数，含子会话，不含索引 |
+| `files` | 成功检查的会话日志文件数，含子会话和命中索引的日志 |
 | `skippedLines` / `errors` | 跳过的坏行数 / 出错文件的路径数组 |
+
+Codex 和 Claude Code 在 `~/.cache/session-digest/` 保存可重建的文件索引，内容限于会话元数据、候选时间和坏行数。索引不可用时直接读取日志。
 
 ## session
 

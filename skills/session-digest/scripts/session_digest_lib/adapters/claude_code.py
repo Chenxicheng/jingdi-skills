@@ -10,7 +10,8 @@ from datetime import datetime, tzinfo
 from pathlib import Path
 
 from ..common import Activity, Session, Turn, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path, _result_text, _session_path, source_paths
-from ..jsonl import read_jsonl
+from ..file_index import FileIndex
+from ..jsonl import Source, read_jsonl
 
 _CC_SKIP_TAGS = re.compile(
     r'^\s*<(?:task-notification|local-command-stdout|local-command-caveat'
@@ -88,12 +89,7 @@ def _cc_extract_text(r: dict) -> str | None:
         return None
     if r.get("toolUseResult") or r.get("sourceToolAssistantUUID"):
         return None
-    content = r.get("message", {}).get("content", "")
-    if isinstance(content, list):
-        text = "\n".join(block["text"] for block in content if block.get("type") == "text")
-    else:
-        text = content or ""
-    text = _CC_CONTEXT.sub("", text).strip()
+    text = _CC_CONTEXT.sub("", _result_text(r.get("message", {}).get("content"))).strip()
     if not text or _CC_SKIP_TAGS.match(text) or _CC_INTERRUPTED.match(text):
         return None
     m = _CC_CMD_TAG.search(text)
@@ -111,12 +107,10 @@ def _cc_extract_text(r: dict) -> str | None:
 
 
 def _cc_last_text(records: list[dict]) -> str:
-    for r in reversed(records):
-        if r.get("type") == "assistant" and not r.get("isSidechain"):
-            for b in reversed(r.get("message", {}).get("content", [])):
-                if b.get("type") == "text":
-                    return b["text"]
-    return ""
+    return next((block["text"] for record in reversed(records)
+                 if record.get("type") == "assistant" and not record.get("isSidechain")
+                 for block in reversed(record.get("message", {}).get("content", []))
+                 if block.get("type") == "text"), "")
 
 
 def _cc_turn_records(records: list[dict]) -> list[tuple[str, list[dict]]]:
@@ -204,7 +198,7 @@ def _cc_tool_activity(records: list[dict], results: dict[str, dict], cwd: str, h
 
 
 def _cc_subagents(directory: Path, session: Session, roots: list[tuple[Turn | None, list[dict]]],
-                  results: dict[str, dict], home: Path, tz: tzinfo, source: dict) -> None:
+                  results: dict[str, dict], home: Path, tz: tzinfo, source: Source) -> None:
     by_call: dict[str, Path] = {}
     by_id = {path.stem.removeprefix("agent-"): path for path in sorted(directory.rglob("agent-*.jsonl"))}
     by_name: dict[str, Path | None] = {}
@@ -212,11 +206,10 @@ def _cc_subagents(directory: Path, session: Session, roots: list[tuple[Turn | No
         try:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, json.JSONDecodeError):
-            source["errors"].append(str(meta_path))
-            continue
+            meta = None
         tool_id = meta.get("toolUseId") if isinstance(meta, dict) else None
         if not isinstance(meta, dict) or (tool_id is not None and not isinstance(tool_id, str)):
-            source["errors"].append(str(meta_path))
+            source.error(meta_path)
             continue
         path = meta_path.with_name(meta_path.name.removesuffix(".meta.json") + ".jsonl")
         if tool_id:
@@ -261,13 +254,9 @@ def _cc_subagents(directory: Path, session: Session, roots: list[tuple[Turn | No
     activity_by_child: dict[Path, tuple[str, list[tuple[datetime, Activity]]]] = {}
     while pending:
         path = pending.popleft()
-        try:
-            records, skipped = read_jsonl(path, _valid_cc_record, project_record=_cc_project_record)
-        except OSError:
-            source["errors"].append(str(path))
+        records = source.read(path, _valid_cc_record, project_record=_cc_project_record)
+        if records is None:
             continue
-        source["files"] += 1
-        source["skippedLines"] += skipped
         child_cwd = next((r["cwd"] for r in records if r.get("cwd")), session.cwd)
         tool_results = _cc_tool_results(records)
         register_calls(records, tool_results, path)
@@ -312,6 +301,19 @@ def _cc_subagents(directory: Path, session: Session, roots: list[tuple[Turn | No
                 owner.include(item, child_cwd, session.cwd, home)
 
 
+def _index_summary(records: list[dict]) -> dict:
+    cwd = ""
+    times = []
+    for record in records:
+        if record.get("isSidechain") or record.get("teamName"):
+            continue
+        if not cwd and (path := record.get("cwd")) and _session_path(path).is_absolute():
+            cwd = path
+        if record.get("type") == "user" and (stamp := record.get("timestamp")):
+            times.append(stamp)
+    return {"cwd": cwd, "times": list(dict.fromkeys(times))}
+
+
 def load_cc_sessions(
     home: Path,
     since: datetime | None,
@@ -320,41 +322,44 @@ def load_cc_sessions(
     tz: tzinfo,
     *, matches_project: Callable[[str], bool] | None = None,
 ) -> tuple[list[Session], dict]:
-    src = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
+    src = Source()
     base = source_paths(home, "claude-code")[0]
     if not base.is_dir():
         src["status"] = "absent"
         return [], src
 
     sessions: list[Session] = []
-    for proj_dir in sorted(base.iterdir()):
-        if not proj_dir.is_dir():
-            continue
-        for sess_file in sorted(proj_dir.glob("*.jsonl")):
+    with FileIndex(home, "claude-code") as file_index:
+        for sess_file in (path for proj_dir in sorted(base.iterdir()) if proj_dir.is_dir()
+                          for path in sorted(proj_dir.glob("*.jsonl"))):
             if not sess_file.is_file():
                 continue
             sid = sess_file.stem
             selected = not session_filter or f"claude-code:{sid}" in session_filter
             if matches_project is None and not selected:
                 continue
-            try:
-                records, skipped = read_jsonl(sess_file, _valid_cc_record, project_record=_cc_project_record)
-            except (OSError, PermissionError):
-                src["errors"].append(str(sess_file))
+            indexed = file_index.inspect(sess_file, src, _valid_cc_record, _index_summary,
+                                         project_record=_cc_project_record)
+            if indexed is None:
                 continue
-            src["files"] += 1
-            src["skippedLines"] += skipped
-
-            root_records = [r for r in records if not r.get("isSidechain") and not r.get("teamName")]
-            cwd = next((value for r in root_records if (value := r.get("cwd")) and _session_path(value).is_absolute()), "")
+            summary, records = indexed
+            cwd = summary["cwd"]
             project_match = matches_project is not None and matches_project(cwd)
             if not selected or (since is None and not project_match):
                 continue
             if not project_match and not any(
-                r.get("type") == "user" and (at := _parse_iso(r.get("timestamp") or "", tz)) is not None
-                and _in_time_range(at, since, until) for r in root_records
+                (at := _parse_iso(stamp, tz)) is not None and _in_time_range(at, since, until)
+                for stamp in summary["times"]
             ):
                 continue
+            if records is None:
+                try:
+                    records, _ = read_jsonl(sess_file, _valid_cc_record, project_record=_cc_project_record)
+                except OSError:
+                    src.error(sess_file)
+                    continue
+            root_records = [r for r in records if not r.get("isSidechain") and not r.get("teamName")]
+            proj_dir = sess_file.parent
             if not cwd:
                 cwd = "/" + proj_dir.name.replace("-", "/")
 
@@ -393,6 +398,4 @@ def load_cc_sessions(
                 sess.skills = list(dict.fromkeys(skill for turn in sess.turns for skill in turn.skills))
                 sessions.append(sess)
 
-    if src["errors"]:
-        src["status"] = "error"
     return sessions, src

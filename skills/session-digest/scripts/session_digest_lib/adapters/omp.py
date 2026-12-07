@@ -14,7 +14,7 @@ from ..common import (
     Session, Turn, _git_commits, _in_time_range, _is_git_commit, _omp_agent_dir, _omp_registered_files,
     _parse_iso, _rel_path, _result_text, source_paths,
 )
-from ..jsonl import read_jsonl
+from ..jsonl import Source
 
 _OMP_SKILL_PATH = re.compile(r'(?:^|/)([\w-]+)/SKILL\.md$')
 
@@ -66,7 +66,7 @@ def load_omp_sessions(
     tz: tzinfo,
     *, matches_project: Callable[[str], bool] | None = None,
 ) -> tuple[list[Session], dict]:
-    src = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
+    src = Source()
     base, archive, registry = source_paths(home, "omp")
     if not any(root.is_dir() for root in (base, archive, registry)):
         src["status"] = "absent"
@@ -95,13 +95,9 @@ def load_omp_sessions(
                 continue
         except OSError:
             continue
-        try:
-            records, skipped = read_jsonl(sess_file, project_record=_omp_project_record)
-        except (OSError, PermissionError):
-            src["errors"].append(str(sess_file))
+        records = src.read(sess_file, project_record=_omp_project_record)
+        if records is None:
             continue
-        src["files"] += 1
-        src["skippedLines"] += skipped
 
         valid_records = []
         for r in records:
@@ -197,16 +193,12 @@ def load_omp_sessions(
             if not (project_match or _in_time_range(at, since, until)):
                 continue
             end = user_entries[i + 1][0] if i + 1 < len(user_entries) else len(branch_records)
-            trecs = branch_records[start:end]
+            assistant = [message.get("content", []) for record in branch_records[start:end]
+                         if record.get("type") == "message" and (message := record["message"]).get("role") == "assistant"]
 
             reply = ""
-            for r in reversed(trecs):
-                if r.get("type") != "message":
-                    continue
-                m = r.get("message") or {}
-                if m.get("role") != "assistant":
-                    continue
-                for c in reversed(m.get("content", [])):
+            for content in reversed(assistant):
+                for c in reversed(content):
                     if c.get("type") == "text":
                         reply = c["text"]; break
                 if reply:
@@ -217,13 +209,8 @@ def load_omp_sessions(
             commits: list[str] = []
             skills_t: list[str] = []
             seen_files: set[str] = set()
-            for r in trecs:
-                if r.get("type") != "message":
-                    continue
-                m = r.get("message") or {}
-                if m.get("role") != "assistant":
-                    continue
-                for c in m.get("content", []):
+            for content in assistant:
+                for c in content:
                     if c.get("type") != "toolCall":
                         continue
                     name = c.get("name", "")
@@ -255,6 +242,4 @@ def load_omp_sessions(
             seen_ids.add(sid)
             sessions.append(sess)
 
-    if src["errors"]:
-        src["status"] = "error"
     return sessions, src

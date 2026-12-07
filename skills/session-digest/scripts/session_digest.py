@@ -29,6 +29,7 @@ from session_digest_lib.adapters.omp import load_omp_sessions
 from session_digest_lib.common import (
     ProjectDirectory, _parse_iso, _project_directory, _project_name, _session_path, _sys_tz, source_paths,
 )
+from session_digest_lib.jsonl import Source
 from session_digest_lib.output import _redact, _redact_value, write_digest
 
 
@@ -141,7 +142,7 @@ def main():
         sessions, sources = [], {}
         for agent, load in adapters.items():
             paths = ()
-            source = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
+            source = Source()
             try:
                 paths = source_paths(home, agent)
                 if (project is not None and selected_project is None) or not session_filter or agent in selected_agents:
@@ -157,8 +158,7 @@ def main():
                     if not any(path.is_dir() for path in paths):
                         source["status"] = "absent"
             except OSError as exc:
-                source["status"] = "error"
-                source["errors"].append(str(exc.filename or (paths[0] if paths else agent)))
+                source.error(exc.filename or (paths[0] if paths else agent))
             sources[agent] = source
         return sessions, sources
 

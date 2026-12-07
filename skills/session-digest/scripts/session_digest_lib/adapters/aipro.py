@@ -9,7 +9,7 @@ from ..common import (
     Activity, Session, SubagentRun, Turn, _git_commits, _in_time_range, _is_git_commit, _parse_iso, _rel_path,
     _session_path, source_paths,
 )
-from ..jsonl import read_jsonl
+from ..jsonl import Source
 
 
 def _valid_event(event: dict) -> bool:
@@ -30,16 +30,9 @@ def _valid_event(event: dict) -> bool:
     return isinstance(kind, str)
 
 
-def _read_transcript(path: Path, source: dict, tz: tzinfo) -> list[dict]:
-    try:
-        events, skipped = read_jsonl(path, _valid_event)
-    except OSError:
-        source["errors"].append(str(path))
-        return []
-    source["files"] += 1
-    source["skippedLines"] += skipped
+def _read_transcript(path: Path, source: Source, tz: tzinfo) -> list[dict]:
     valid = []
-    for event in events:
+    for event in source.read(path, _valid_event) or ():
         event["timestamp"] = _parse_iso(event["timestamp"], tz)
         if event["timestamp"] is None:
             source["skippedLines"] += 1
@@ -82,7 +75,7 @@ def _milliseconds(value, tz: tzinfo) -> datetime | None:
         return None
 
 
-def _read_runs(paths: list[Path], source: dict, tz: tzinfo) -> dict[str, SubagentRun]:
+def _read_runs(paths: list[Path], source: Source, tz: tzinfo) -> dict[str, SubagentRun]:
     def valid_record(record: dict) -> bool:
         if record.get("type") != "agent-run.put":
             return True
@@ -94,13 +87,8 @@ def _read_runs(paths: list[Path], source: dict, tz: tzinfo) -> dict[str, Subagen
 
     runs: dict[str, SubagentRun] = {}
     for path in paths:
-        try:
-            records, skipped = read_jsonl(path, valid_record, project_record=project_record)
-        except OSError:
-            source["errors"].append(str(path))
-            continue
-        source["skippedLines"] += skipped
-        for record in records:
+        records = source.read(path, valid_record, project_record=project_record, count_file=False)
+        for record in records or ():
             task_id = record["id"]
             run = runs.get(task_id)
             if run is None:
@@ -136,7 +124,7 @@ def _apply_task_event(run: SubagentRun, event: dict, transcript_starts: dict[str
         run.output_preview = _text(event.get("output_preview")) or run.output_preview
 
 
-def _fold_subagents(session: Session, events: list[dict], source: dict, base: Path, home: Path, tz: tzinfo,
+def _fold_subagents(session: Session, events: list[dict], source: Source, base: Path, home: Path, tz: tzinfo,
                     owners: dict[str, Turn], seen_calls: set[str], includes: Callable[[datetime | None], bool]) -> None:
     sid, cwd = session.id, session.cwd
     children = sorted((base / sid / "agents").glob("*.jsonl"))
@@ -216,7 +204,7 @@ def load_aipro_sessions(
     tz: tzinfo,
     *, matches_project: Callable[[str], bool] | None = None, use_project_index: bool = False,
 ) -> tuple[list[Session], dict]:
-    source = {"status": "ok", "files": 0, "skippedLines": 0, "errors": []}
+    source = Source()
     base = source_paths(home, "aipro")[0]
     if not base.is_dir():
         source["status"] = "absent"
@@ -233,10 +221,9 @@ def load_aipro_sessions(
         try:
             entry = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValueError):
-            source["errors"].append(str(path))
-            continue
+            entry = None
         if not isinstance(entry, dict) or entry.get("id") != path.stem:
-            source["errors"].append(str(path))
+            source.error(path)
             continue
         metadata.setdefault(path.stem, entry)
 
@@ -326,6 +313,4 @@ def load_aipro_sessions(
             session.skills = list(dict.fromkeys(skill for activity in activities for skill in activity.skills))
             sessions.append(session)
 
-    if source["errors"]:
-        source["status"] = "error"
     return sessions, source

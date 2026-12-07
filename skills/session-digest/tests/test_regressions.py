@@ -17,7 +17,7 @@ from session_digest_lib.adapters.claude_code import _cc_extract_text, load_cc_se
 from session_digest_lib.adapters.codex import _codex_patch_paths, load_codex_sessions
 from session_digest_lib.adapters.omp import load_omp_sessions
 from session_digest_lib.common import Session, Turn, _parse_iso, _sys_tz
-from session_digest_lib.jsonl import read_jsonl
+from session_digest_lib.jsonl import Source, read_jsonl
 from session_digest_lib.output import _session_row, _turn_row, write_digest
 
 SINCE = datetime(2026, 11, 14, tzinfo=f.TZ8)
@@ -711,6 +711,25 @@ class RegressionTests(unittest.TestCase):
         sessions, src = load_codex_sessions(self.home, SINCE, UNTIL, None, f.TZ8)
         self.assertEqual([s.id for s in sessions], ["recoverable"])
         self.assertEqual(src["skippedLines"], 3)
+
+    def test_codex_rereads_a_rollout_changed_since_discovery(self):
+        path = self.codex("live", [f._cri("user", "first prompt", f.T_D14_08)])
+        mtime = SINCE.timestamp() + 1
+        os.utime(path, (mtime, mtime))
+        read = Source.read
+
+        def read_then_append(source, file, *args, **kwargs):
+            records = read(source, file, *args, **kwargs)
+            if file == path:
+                with path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(f._cri("user", "new prompt", f.T_D14_12)) + "\n")
+                os.utime(path, (mtime, mtime))
+            return records
+
+        with patch.object(Source, "read", read_then_append):
+            sessions, source = load_codex_sessions(self.home, SINCE, UNTIL, None, f.TZ8)
+        self.assertEqual(source["files"], 1)
+        self.assertEqual([turn.prompt for turn in sessions[0].turns], ["first prompt", "new prompt"])
 
     def test_codex_skips_malformed_nested_records_without_losing_the_turn(self):
         bad_meta = {"type": "session_meta", "payload": "invalid metadata"}
