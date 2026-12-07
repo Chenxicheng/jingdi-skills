@@ -13,7 +13,7 @@ description: 创建本地原子化 Git commit：提交当前或指定范围的�
    （避免过多 commit）并传入 `commit_groups`；
    否则用 `inspect`，仅在用户指定路径时传入最大范围 `commit_files`。
    将相关目的、范围、Issue 线索与关闭语义整理为 `intent`。
-3. 创建不继承对话历史的新 Subagent，不指定 model。仅发送 Delegation Envelope 并等待。
+3. 创建不继承对话历史的新 Subagent。按用户请求或适用的 AGENTS.md 指定 model，均未指定时沿用默认模型。仅发送 Delegation Envelope 并等待。
 4. 核对返回的 JSON 结构并转述结果；格式错误时报告异常，不再运行 Git。
 
 Subagent 独占仓库检查、分组、commit message、Git 写入与结果记录；不可用时停止。
